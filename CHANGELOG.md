@@ -1,3 +1,9 @@
+## v2.15.0 (unreleased)
+
+ENHANCEMENTS:
+
+- `azapi` provider: Support `enable_resource_plugins` feature flag (default `false`). When enabled, `azapi_resource` applies curated per-resource-type rules: plan-time validation of `name` and `body`, plan-time rejection of changes the API refuses, replacement planning, and request adjustments the API requires. The first plugin covers `Microsoft.KeyVault/vaults`. Can also be sourced from the `ARM_ENABLE_RESOURCE_PLUGINS` environment variable.
+
 ## v2.14.0
 
 ENHANCEMENTS:

@@ -21,6 +21,7 @@ import (
 	"github.com/Azure/terraform-provider-azapi/internal/clients"
 	"github.com/Azure/terraform-provider-azapi/internal/docstrings"
 	"github.com/Azure/terraform-provider-azapi/internal/locks"
+	"github.com/Azure/terraform-provider-azapi/internal/plugins"
 	"github.com/Azure/terraform-provider-azapi/internal/retry"
 	"github.com/Azure/terraform-provider-azapi/internal/services/common"
 	"github.com/Azure/terraform-provider-azapi/internal/services/defaults"
@@ -538,6 +539,11 @@ func (r *AzapiResource) ValidateConfig(ctx context.Context, request resource.Val
 			response.Diagnostics.AddError("Invalid configuration", err.Error())
 			return
 		}
+		if p := r.resourcePlugin(resourceType); p != nil {
+			if doc, ok := pluginDocument(config, config.Body); ok {
+				addPluginFindings(&response.Diagnostics, p, p.Validate(doc))
+			}
+		}
 	}
 }
 
@@ -778,6 +784,21 @@ func (r *AzapiResource) ModifyPlan(ctx context.Context, request resource.ModifyP
 		}
 	}
 
+	if p := r.resourcePlugin(plan.Type.ValueString()); p != nil {
+		if planned, ok := pluginDocument(plan, plan.Body); ok {
+			var prior map[string]any
+			if state != nil {
+				prior, _ = pluginDocument(state, state.Body)
+			}
+			result := p.PlanDiff(plugins.Diff{Prior: prior, Planned: planned})
+			addPluginFindings(&response.Diagnostics, p, result.Findings)
+			addPluginReplacements(&response.Diagnostics, &response.RequiresReplace, p, result.Replace)
+			if response.Diagnostics.HasError() {
+				return
+			}
+		}
+	}
+
 	if r.ProviderData.Features.EnablePreflight {
 		parentId := plan.ParentID.ValueString()
 		if parentId == "" {
@@ -929,6 +950,7 @@ func (r *AzapiResource) CreateUpdate(ctx context.Context, requestConfig tfsdk.Co
 		}
 	}
 
+	var existing interface{}
 	if !isNewResource {
 		ignoreBodyChanges := common.AsStringList(config.IgnoreBodyChanges)
 		if len(ignoreBodyChanges) != 0 {
@@ -936,7 +958,7 @@ func (r *AzapiResource) CreateUpdate(ctx context.Context, requestConfig tfsdk.Co
 				Headers:         common.AsMapOfString(plan.ReadHeaders),
 				QueryParameters: clients.NewQueryParameters(common.AsMapOfLists(plan.ReadQueryParameters)),
 			}
-			existing, err := client.Get(ctx, id.AzureResourceId, id.ApiVersion, requestOptions)
+			existing, err = client.Get(ctx, id.AzureResourceId, id.ApiVersion, requestOptions)
 			if err != nil {
 				diagnostics.AddError("Failed to retrieve resource", fmt.Errorf("reading %s: %+v", id, err).Error())
 				return
@@ -964,6 +986,24 @@ func (r *AzapiResource) CreateUpdate(ctx context.Context, requestConfig tfsdk.Co
 		if ok {
 			body = v
 		}
+	}
+
+	if p := r.resourcePlugin(plan.Type.ValueString()); p != nil && p.Rules.BeforePut != nil {
+		put := plugins.Put{Body: body}
+		if !isNewResource {
+			if existing == nil {
+				requestOptions := clients.RequestOptions{
+					Headers:         common.AsMapOfString(plan.ReadHeaders),
+					QueryParameters: clients.NewQueryParameters(common.AsMapOfLists(plan.ReadQueryParameters)),
+				}
+				if existing, err = client.Get(ctx, id.AzureResourceId, id.ApiVersion, requestOptions); err != nil {
+					diagnostics.AddError("Failed to retrieve resource", fmt.Errorf("reading %s: %+v", id, err).Error())
+					return
+				}
+			}
+			put.Remote, _ = existing.(map[string]interface{})
+		}
+		p.Rules.BeforePut(&put)
 	}
 
 	// create/update the resource
