@@ -8,6 +8,7 @@ type UserFeatures struct {
 	IgnoreNoOpChanges        bool
 	DisableDefaultOutput     bool
 	PreserveResourceIDCasing bool
+	EnableResourcePlugins    bool
 }
 
 func Default() UserFeatures {
@@ -19,5 +20,6 @@ func Default() UserFeatures {
 		IgnoreNoOpChanges:        true,
 		DisableDefaultOutput:     false,
 		PreserveResourceIDCasing: false,
+		EnableResourcePlugins:    false,
 	}
 }
