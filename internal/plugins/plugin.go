@@ -30,13 +30,16 @@ type Plugin struct {
 	Rules   Rules
 
 	// Compiled by NewRegistry.
-	validate []validateRule
-	forceNew []path
+	validate    []validateRule
+	forceNew    []path
+	transitions []transitionRule
 }
 
-// Rules is the knowledge a plugin carries. Every path is an ARM JSON path (see
-// path.go) and must resolve in the bicep definition of every API version in the
-// plugin's range; the catalog test enforces this.
+// Rules is the knowledge a plugin carries. Every path, including the paths
+// conditions and message placeholders read, is an ARM JSON path (see path.go)
+// and must resolve in the bicep definition of every API version in the
+// plugin's range; the catalog test enforces this. Paths inside CustomizeDiff
+// and BeforePut are not checked.
 type Rules struct {
 	// Validate maps a path to checks applied to every known, non-null value at
 	// that path.
@@ -44,8 +47,15 @@ type Rules struct {
 	// ForceNew lists paths whose planned change requires replacing the resource.
 	// Array markers are not allowed.
 	ForceNew []string
+	// Requirements are property combinations the API refuses whatever the prior
+	// state, checked in order against the planned document on create and update.
+	Requirements []Requirement
+	// Transitions maps the path of a string property to the ordered rules for
+	// how its value may change, checked on create and update. Array markers are
+	// not allowed.
+	Transitions map[string][]Transition
 	// CustomizeDiff decides plan-time outcomes that depend on prior and planned
-	// values together.
+	// values together and that Requirements and Transitions cannot express.
 	CustomizeDiff func(Diff) DiffResult
 	// BeforePut adjusts the request body right before azapi_resource sends it.
 	BeforePut func(*Put)
@@ -64,11 +74,7 @@ func (p *Plugin) compile() error {
 	if err := p.Versions.validate(); err != nil {
 		return err
 	}
-	raws := make([]string, 0, len(p.Rules.Validate))
-	for raw := range p.Rules.Validate {
-		raws = append(raws, raw)
-	}
-	sort.Strings(raws)
+	raws := sortedKeys(p.Rules.Validate)
 	p.validate = make([]validateRule, 0, len(raws))
 	for _, raw := range raws {
 		checks := p.Rules.Validate[raw]
@@ -92,7 +98,42 @@ func (p *Plugin) compile() error {
 		}
 		p.forceNew = append(p.forceNew, parsed)
 	}
+	for i, r := range p.Rules.Requirements {
+		if err := r.validate(); err != nil {
+			return fmt.Errorf("requirement %d (%s): %w", i, r.Path, err)
+		}
+	}
+	raws = sortedKeys(p.Rules.Transitions)
+	p.transitions = make([]transitionRule, 0, len(raws))
+	for _, raw := range raws {
+		transitions := p.Rules.Transitions[raw]
+		if len(transitions) == 0 {
+			return fmt.Errorf("transitions path %q has no transitions", raw)
+		}
+		parsed, err := parsePath(raw)
+		if err != nil {
+			return fmt.Errorf("transitions: %w", err)
+		}
+		if parsed.hasEach() {
+			return fmt.Errorf("transitions path %q must not contain []", raw)
+		}
+		for i, t := range transitions {
+			if err := t.validate(); err != nil {
+				return fmt.Errorf("transition %d of %q: %w", i, raw, err)
+			}
+		}
+		p.transitions = append(p.transitions, transitionRule{raw: raw, path: parsed, transitions: transitions})
+	}
 	return nil
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // VersionRange selects API versions by date. From is inclusive; Until is
