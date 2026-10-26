@@ -9,7 +9,9 @@ import (
 
 // Resolve reports the rules of p that do not hold against def, the bicep
 // definition of one API version: a path def does not declare, or a
-// OneOfIgnoreCase check that rejects a value def declares.
+// OneOfIgnoreCase check that rejects a value def declares. Paths cover
+// Validate, ForceNew, Transitions and Requirements, including the paths their
+// conditions and message placeholders read.
 func (p *Plugin) Resolve(def *aztypes.ResourceType) []error {
 	var errs []error
 	resolvePath := func(kind, raw string, parsed path) []aztypes.TypeBase {
@@ -41,6 +43,20 @@ func (p *Plugin) Resolve(def *aztypes.ResourceType) []error {
 	}
 	for i, parsed := range p.forceNew {
 		resolvePath("force_new", p.Rules.ForceNew[i], parsed)
+	}
+	for _, t := range p.transitions {
+		resolvePath("transitions", t.raw, t.path)
+	}
+	seen := make(map[string]bool)
+	for _, r := range p.Rules.Requirements {
+		for _, raw := range r.paths() {
+			if seen[raw] {
+				continue
+			}
+			seen[raw] = true
+			parsed, _ := parsePath(raw) // NewRegistry rejected malformed paths
+			resolvePath("requirement", raw, parsed)
+		}
 	}
 	return errs
 }

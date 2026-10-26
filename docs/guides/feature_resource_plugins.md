@@ -52,6 +52,34 @@ Request adjustments:
 
 - The Key Vault API rejects a request without `properties.accessPolicies`, even for vaults that use RBAC authorization. When `body` omits it, the provider sends an empty list on create and the vault's current access policies on update, so policies managed outside the resource are kept. Set `accessPolicies = []` to remove all access policies.
 
+### Microsoft.Storage/storageAccounts (API versions 2023-05-01 and later, advisory)
+
+Validation:
+
+- `name`: 3-24 lowercase letters and digits.
+- `properties.networkAcls.ipRules[*].value`: a public IPv4 address, or a public IPv4 CIDR block with a prefix of /30 or shorter.
+
+Plan-time checks:
+
+- `properties.accessTier` requires `kind` `BlobStorage`, `FileStorage` or `StorageV2`.
+- `properties.isHnsEnabled = true` requires `kind` `BlobStorage`, `BlockBlobStorage` or `StorageV2`.
+- `properties.isNfsV3Enabled = true` requires `isHnsEnabled = true`, and a `Standard` `StorageV2` or `Premium` `BlockBlobStorage` account.
+- `properties.enableExtendedGroups = true` requires `isNfsV3Enabled = true` and `supportsHttpsTrafficOnly = false`.
+- `properties.largeFileSharesState`: `Enabled` requires `kind` `FileStorage` or `StorageV2`; `Disabled` is rejected on create.
+- `properties.encryption.requireInfrastructureEncryption = true` requires a `StorageV2` account, or a `Premium` `BlockBlobStorage` or `FileStorage` account.
+- `properties.encryption.services.queue.keyType` and `.table.keyType` cannot be `Account` when `kind` is `Storage`.
+- `properties.immutableStorageWithVersioning.immutabilityPolicy.state` must start as `Disabled` or `Unlocked`, and only `Unlocked` can change to `Locked`.
+- Changing `kind` to the retired `Storage` or `BlobStorage` kinds is rejected.
+
+Replacement (warning only while advisory):
+
+- Changes to `extendedLocation.name`, `properties.isHnsEnabled`, `properties.isNfsV3Enabled`, `properties.dnsEndpointType`, `properties.encryption.requireInfrastructureEncryption`, and the queue and table `keyType`.
+- A `kind` change other than `Storage` to `StorageV2`.
+- A `sku.name` tier change (`Standard` / `Premium`), or a replication change across the zonal boundary other than to its migration pair (`LRS`/`ZRS`, `GRS`/`GZRS`, `RAGRS`/`RAGZRS`).
+- `largeFileSharesState` from `Enabled` to `Disabled`, and any change of a `Locked` immutability policy state.
+
+Request adjustments: none.
+
 ## Example
 
 ```hcl

@@ -58,9 +58,10 @@ type DiffResult struct {
 	Findings []Finding
 }
 
-// PlanDiff applies ForceNew and CustomizeDiff. A ForceNew path triggers when
-// the planned document sets it to a value that differs from Prior or is unknown;
-// removing it from the configuration leaves the remote value alone and does not.
+// PlanDiff applies ForceNew, Requirements, Transitions (ordered by path) and
+// CustomizeDiff, in that order. A ForceNew path triggers when the planned
+// document sets it to a value that differs from Prior or is unknown; removing it
+// from the configuration leaves the remote value alone and does not.
 func (p *Plugin) PlanDiff(d Diff) DiffResult {
 	var out DiffResult
 	if d.Prior != nil {
@@ -77,6 +78,12 @@ func (p *Plugin) PlanDiff(d Diff) DiffResult {
 				Message: "cannot be changed in place, so the resource must be replaced",
 			})
 		}
+	}
+	out.Findings = append(out.Findings, checkRequirements(d.Planned, p.Rules.Requirements)...)
+	for _, t := range p.transitions {
+		r := t.check(d)
+		out.Replace = append(out.Replace, r.Replace...)
+		out.Findings = append(out.Findings, r.Findings...)
 	}
 	if p.Rules.CustomizeDiff != nil {
 		custom := p.Rules.CustomizeDiff(d)
