@@ -2,8 +2,9 @@
 
 ENHANCEMENTS:
 
-- `azapi` provider: Support `enable_resource_plugins` feature flag (default `false`). When enabled, `azapi_resource` applies curated per-resource-type rules: plan-time validation of `name` and `body`, plan-time rejection of changes the API refuses, replacement planning, and request adjustments the API requires. The first plugin covers `Microsoft.KeyVault/vaults`. Can also be sourced from the `ARM_ENABLE_RESOURCE_PLUGINS` environment variable.
+- `azapi` provider: Support `enable_resource_plugins` feature flag (default `false`). When enabled, `azapi_resource` applies curated per-resource-type rules: plan-time validation of `name` and `body`, plan-time rejection of changes and property combinations the API refuses, replacement planning, warnings for ineffective settings and retired values, request adjustments the API requires, and suppression of differences in how Azure writes values back. The first plugin covers `Microsoft.KeyVault/vaults`. Can also be sourced from the `ARM_ENABLE_RESOURCE_PLUGINS` environment variable.
 - `azapi_resource`: Add an advisory resource plugin for `Microsoft.Storage/storageAccounts` (API versions 2023-05-01 and later).
+- `azapi_resource`: Add an advisory resource plugin for `Microsoft.Authorization/roleAssignments` (API versions 2020-04-01-preview and later).
 
 ## v2.14.0
 

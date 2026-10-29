@@ -3,6 +3,7 @@ package utils_test
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/Azure/terraform-provider-azapi/utils"
@@ -1833,6 +1834,50 @@ func Test_UpdateObject_CompositeKeyIdentifier(t *testing.T) {
 				gotBytes, _ := json.MarshalIndent(got, "", "  ")
 				expBytes, _ := json.MarshalIndent(expected, "", "  ")
 				t.Fatalf("composite key identifier failed:\n got: %s\nwant: %s", string(gotBytes), string(expBytes))
+			}
+		})
+	}
+}
+
+func Test_UpdateObject_Equivalent(t *testing.T) {
+	// cidr32 treats an address and the same address as a /32 block as equal at
+	// the ipRules value path, which array items share.
+	cidr32 := func(path string, old, new interface{}) bool {
+		o, _ := old.(string)
+		n, _ := new.(string)
+		return path == "properties.ipRules.value" && strings.TrimSuffix(o, "/32") == strings.TrimSuffix(n, "/32")
+	}
+	testcases := []struct {
+		Name                 string
+		OldJson              string
+		NewJson              string
+		ExpectJson           string
+		ListUniqueIdProperty map[string]string
+	}{
+		{
+			Name:       "equivalent values keep the old value, others take the new value",
+			OldJson:    `{"properties": {"ipRules": [{"value": "1.2.3.4", "action": "Allow"}], "other": "1.2.3.4"}}`,
+			NewJson:    `{"properties": {"ipRules": [{"value": "1.2.3.4/32", "action": "allow"}], "other": "1.2.3.4/32"}}`,
+			ExpectJson: `{"properties": {"ipRules": [{"value": "1.2.3.4", "action": "allow"}], "other": "1.2.3.4/32"}}`,
+		},
+		{
+			Name:                 "items identified by equivalent keys match",
+			OldJson:              `{"properties": {"ipRules": [{"value": "1.2.3.4"}, {"value": "5.6.7.0/24"}]}}`,
+			NewJson:              `{"properties": {"ipRules": [{"value": "5.6.7.0/24"}, {"value": "9.9.9.9/32"}, {"value": "1.2.3.4/32"}]}}`,
+			ExpectJson:           `{"properties": {"ipRules": [{"value": "1.2.3.4"}, {"value": "5.6.7.0/24"}, {"value": "9.9.9.9/32"}]}}`,
+			ListUniqueIdProperty: map[string]string{"properties.ipRules": "value"},
+		},
+	}
+	for _, tc := range testcases {
+		t.Run(tc.Name, func(t *testing.T) {
+			var oldObj, newObj, expected interface{}
+			_ = json.Unmarshal([]byte(tc.OldJson), &oldObj)
+			_ = json.Unmarshal([]byte(tc.NewJson), &newObj)
+			_ = json.Unmarshal([]byte(tc.ExpectJson), &expected)
+			got := utils.UpdateObject(oldObj, newObj, utils.UpdateJsonOption{Equivalent: cidr32, ListUniqueIdProperty: tc.ListUniqueIdProperty})
+			if !reflect.DeepEqual(got, expected) {
+				gotBytes, _ := json.Marshal(got)
+				t.Fatalf("got %s, want %s", gotBytes, tc.ExpectJson)
 			}
 		})
 	}

@@ -100,3 +100,59 @@ resource "azapi_resource" "test" {
 }
 `, r.template(data), enabled, data.RandomString, properties)
 }
+
+func TestAccGenericResource_resourcePluginsRoleAssignment(t *testing.T) {
+	data := acceptance.BuildTestData(t, "azapi_resource", "test")
+	r := GenericResource{}
+
+	const withCondition = `
+      description      = "acceptance test"
+      condition        = "@Resource[Microsoft.Storage/storageAccounts/blobServices/containers:name] StringEqualsIgnoreCase 'example'"
+      conditionVersion = "2.0"
+`
+	data.ResourceTest(t, r, []resource.TestStep{
+		{
+			Config: r.resourcePluginsRoleAssignment(data, withCondition),
+			Check: resource.ComposeTestCheckFunc(
+				check.That(data.ResourceName).ExistsInAzure(r),
+				check.That(data.ResourceName).Key("output.properties.description").HasValue("acceptance test"),
+			),
+		},
+		{
+			// The plugin sends null for the removed properties; an update that
+			// omits them leaves them on the role assignment.
+			Config: r.resourcePluginsRoleAssignment(data, ""),
+			Check: resource.ComposeTestCheckFunc(
+				check.That(data.ResourceName).ExistsInAzure(r),
+				check.That(data.ResourceName).Key("output.properties.description").DoesNotExist(),
+				check.That(data.ResourceName).Key("output.properties.condition").DoesNotExist(),
+			),
+		},
+	})
+}
+
+func (r GenericResource) resourcePluginsRoleAssignment(data acceptance.TestData, properties string) string {
+	return fmt.Sprintf(`
+provider "azapi" {
+  enable_resource_plugins = true
+}
+
+%[1]s
+
+data "azapi_client_config" "current" {}
+
+resource "azapi_resource" "test" {
+  type      = "Microsoft.Authorization/roleAssignments@2022-04-01"
+  parent_id = azapi_resource.resourceGroup.id
+  name      = uuidv5("url", "acctest-role-assignment-%[2]s")
+  body = {
+    properties = {
+      principalId      = data.azapi_client_config.current.object_id
+      roleDefinitionId = "${data.azapi_client_config.current.subscription_resource_id}/providers/Microsoft.Authorization/roleDefinitions/2a2b9908-6ea1-4ae2-8e65-a410df84e7d1"
+%[3]s
+    }
+  }
+  response_export_values = ["properties.description", "properties.condition"]
+}
+`, r.template(data), data.RandomString, properties)
+}

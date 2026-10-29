@@ -121,6 +121,12 @@ type UpdateJsonOption struct {
 	// IgnoreOtherItemsInList defines list paths where items that exist only in the new/remote value
 	// should be ignored (not appended) when shaping the result.
 	IgnoreOtherItemsInList map[string]bool
+
+	// Equivalent reports whether old (config) and new (remote) values at path are the same value
+	// written differently; the old value is kept when it holds. path uses the ListUniqueIdProperty
+	// format: array items share the array's path. List items identified by ListUniqueIdProperty
+	// match when their identifier values are equal or equivalent.
+	Equivalent func(path string, old, new interface{}) bool
 }
 
 // UpdateObject is used to get an updated object which has same schema as old, but with new value
@@ -130,6 +136,9 @@ func UpdateObject(old interface{}, new interface{}, option UpdateJsonOption) int
 
 func updateObjectAtPath(old interface{}, new interface{}, option UpdateJsonOption, path string) interface{} {
 	if reflect.DeepEqual(old, new) {
+		return old
+	}
+	if option.Equivalent != nil && path != "" && old != nil && new != nil && option.Equivalent(path, old, new) {
 		return old
 	}
 	switch oldValue := old.(type) {
@@ -185,7 +194,7 @@ func updateObjectAtPath(old interface{}, new interface{}, option UpdateJsonOptio
 					continue
 				}
 				for index, newItem := range newArr {
-					if areSameArrayItemsByKey(oldItem, newItem, identifierKey) && !used[index] {
+					if sameArrayItems(oldItem, newItem, identifierKey, path, option) && !used[index] {
 						res = append(res, updateObjectAtPath(oldItem, newItem, option, path))
 						used[index] = true
 						break
@@ -223,6 +232,34 @@ func areSameArrayItemsByKey(a, b interface{}, key string) bool {
 		return false
 	}
 	return aId == bId
+}
+
+// sameArrayItems reports whether a and b are the same list item: their identifiers by key are
+// equal or, with option.Equivalent, each identifier value is equal or equivalent.
+func sameArrayItems(a, b interface{}, key, path string, option UpdateJsonOption) bool {
+	if areSameArrayItemsByKey(a, b, key) {
+		return true
+	}
+	aMap, okA := a.(map[string]interface{})
+	bMap, okB := b.(map[string]interface{})
+	if option.Equivalent == nil || !okA || !okB {
+		return false
+	}
+	matched := false
+	for _, k := range strings.Split(key, ",") {
+		k = strings.TrimSpace(k)
+		av, bv := aMap[k], bMap[k]
+		switch {
+		case av == nil && bv == nil:
+			continue
+		case av == nil || bv == nil:
+			return false
+		case !reflect.DeepEqual(av, bv) && !option.Equivalent(strings.TrimPrefix(path+"."+k, "."), av, bv):
+			return false
+		}
+		matched = true
+	}
+	return matched
 }
 
 // identifierOfArrayItemByKey extracts an identifier from an array item using key (e.g. "name").

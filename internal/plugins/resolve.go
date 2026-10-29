@@ -2,36 +2,50 @@ package plugins
 
 import (
 	"fmt"
+	"math"
 	"strings"
 
 	aztypes "github.com/Azure/terraform-provider-azapi/internal/azure/types"
 )
 
+// literalCheck is a check the resolve gate compares with the string literals
+// bicep declares at its path, e.g. OneOfIgnoreCase.
+type literalCheck interface {
+	acceptsLiteral(s string) bool
+}
+
 // Resolve reports the rules of p that do not hold against def, the bicep
-// definition of one API version: a path def does not declare, or a
-// OneOfIgnoreCase check that rejects a value def declares. Paths cover
-// Validate, ForceNew, Transitions and Requirements, including the paths their
-// conditions and message placeholders read.
+// definition of one API version: a path def does not declare, a literal check
+// (OneOfIgnoreCase, DelimitedOneOfIgnoreCase) that rejects a value def
+// declares, or a Defaults value def does not accept. Paths cover every rule
+// field, including the paths conditions, message placeholders, UniqueBy keys
+// and ListKeys read; ForEach-relative paths resolve under the array.
 func (p *Plugin) Resolve(def *aztypes.ResourceType) []error {
 	var errs []error
-	resolvePath := func(kind, raw string, parsed path) []aztypes.TypeBase {
-		leaves := resolve(def, parsed)
-		if len(leaves) == 0 {
-			errs = append(errs, fmt.Errorf("%s path %q is not declared by %s", kind, raw, def.Name))
+	leavesOf := func(raw string) []aztypes.TypeBase {
+		parsed, _ := parsePath(raw) // NewRegistry rejected malformed paths
+		return resolve(def, parsed)
+	}
+	seen := make(map[rulePath]bool)
+	for _, ref := range p.refs {
+		if seen[ref] {
+			continue
 		}
-		return leaves
+		seen[ref] = true
+		if len(leavesOf(ref.raw)) == 0 {
+			errs = append(errs, fmt.Errorf("%s path %q is not declared by %s", ref.kind, ref.raw, def.Name))
+		}
 	}
 	for _, rule := range p.validate {
-		leaves := resolvePath("validate", rule.raw, rule.path)
 		for _, check := range rule.checks {
-			oneOf, ok := check.(oneOfIgnoreCase)
+			lc, ok := check.(literalCheck)
 			if !ok {
 				continue
 			}
 			var rejected []string
-			for _, leaf := range leaves {
+			for _, leaf := range leavesOf(rule.raw) {
 				for _, literal := range literals(leaf) {
-					if !oneOf.accepts(literal) {
+					if !lc.acceptsLiteral(literal) {
 						rejected = append(rejected, literal)
 					}
 				}
@@ -41,24 +55,56 @@ func (p *Plugin) Resolve(def *aztypes.ResourceType) []error {
 			}
 		}
 	}
-	for i, parsed := range p.forceNew {
-		resolvePath("force_new", p.Rules.ForceNew[i], parsed)
-	}
-	for _, t := range p.transitions {
-		resolvePath("transitions", t.raw, t.path)
-	}
-	seen := make(map[string]bool)
-	for _, r := range p.Rules.Requirements {
-		for _, raw := range r.paths() {
-			if seen[raw] {
-				continue
-			}
-			seen[raw] = true
-			parsed, _ := parsePath(raw) // NewRegistry rejected malformed paths
-			resolvePath("requirement", raw, parsed)
+	for _, raw := range sortedKeys(p.Rules.Defaults) {
+		v := jsonValue(p.Rules.Defaults[raw])
+		leaves := leavesOf(raw)
+		if len(leaves) != 0 && !acceptsAny(leaves, v) {
+			errs = append(errs, fmt.Errorf("defaults path %q: %s is not accepted by %s", raw, describe(v), def.Name))
 		}
 	}
 	return errs
+}
+
+func acceptsAny(types []aztypes.TypeBase, v any) bool {
+	for _, t := range types {
+		if accepts(t, v) {
+			return true
+		}
+	}
+	return false
+}
+
+// accepts reports whether the bicep type t admits the JSON value v. String
+// patterns and lengths are not checked.
+func accepts(t aztypes.TypeBase, v any) bool {
+	switch t := t.(type) {
+	case *aztypes.AnyType:
+		return true
+	case *aztypes.StringLiteralType:
+		return v == t.Value
+	case *aztypes.UnionType:
+		for _, element := range t.Elements {
+			if accepts(deref(element), v) {
+				return true
+			}
+		}
+	case *aztypes.StringType:
+		_, ok := v.(string)
+		return ok
+	case *aztypes.BooleanType:
+		_, ok := v.(bool)
+		return ok
+	case *aztypes.IntegerType:
+		f, ok := v.(float64)
+		return ok && f == math.Trunc(f) && (t.MinValue == nil || f >= float64(*t.MinValue)) && (t.MaxValue == nil || f <= float64(*t.MaxValue))
+	case *aztypes.ArrayType:
+		_, ok := v.([]any)
+		return ok
+	case *aztypes.ObjectType, *aztypes.DiscriminatedObjectType:
+		_, ok := v.(map[string]any)
+		return ok
+	}
+	return false
 }
 
 // resolve returns the types a path reaches from t.
