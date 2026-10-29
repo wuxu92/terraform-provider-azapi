@@ -160,9 +160,8 @@ func chainCustomizeDiff(a, b func(Diff) DiffResult) func(Diff) DiffResult {
 		return a
 	}
 	return func(d Diff) DiffResult {
-		out, more := a(d), b(d)
-		out.Replace = append(out.Replace, more.Replace...)
-		out.Findings = append(out.Findings, more.Findings...)
+		out := a(d)
+		out.add(b(d))
 		return out
 	}
 }

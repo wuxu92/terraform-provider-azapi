@@ -32,13 +32,49 @@ var IgnoreCase = stringEquivalence(strings.EqualFold)
 // order and case, e.g. "Logging, Metrics" and "metrics,logging" with sep ",".
 func CSVSetIgnoreCase(sep string) Equivalence {
 	tokens := func(s string) map[string]bool {
-		out := map[string]bool{}
-		for _, t := range strings.Split(s, sep) {
-			out[strings.ToLower(strings.TrimSpace(t))] = true
+		parts := strings.Split(s, sep)
+		for i, t := range parts {
+			parts[i] = strings.TrimSpace(t)
 		}
-		return out
+		return foldedSet(parts)
 	}
 	return stringEquivalence(func(c, r string) bool { return reflect.DeepEqual(tokens(c), tokens(r)) })
+}
+
+// SetIgnoreCase holds for lists of strings with the same elements in any order
+// and case, e.g. ["Get", "List"] and ["list", "get"]. A list's elements share
+// its path, so it also holds for two strings that differ only in case.
+var SetIgnoreCase Equivalence = func(config, remote any) bool {
+	if IgnoreCase(config, remote) {
+		return true
+	}
+	c, okC := stringList(config)
+	r, okR := stringList(remote)
+	return okC && okR && reflect.DeepEqual(foldedSet(c), foldedSet(r))
+}
+
+// stringList returns the elements of a list of strings.
+func stringList(v any) ([]string, bool) {
+	list, ok := v.([]any)
+	if !ok {
+		return nil, false
+	}
+	out := make([]string, len(list))
+	for i, item := range list {
+		if out[i], ok = item.(string); !ok {
+			return nil, false
+		}
+	}
+	return out, true
+}
+
+// foldedSet returns the lower-cased items as a set.
+func foldedSet(items []string) map[string]bool {
+	out := make(map[string]bool, len(items))
+	for _, item := range items {
+		out[strings.ToLower(item)] = true
+	}
+	return out
 }
 
 // IPv4HostAsCIDR32 holds for an IPv4 address and the same address as a /32

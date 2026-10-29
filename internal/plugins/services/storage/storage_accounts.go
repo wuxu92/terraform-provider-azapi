@@ -48,10 +48,17 @@ func StorageAccounts() plugins.Plugin {
 					"the API rejects Disabled on create and update, and large file shares cannot be disabled once enabled; omit the property to leave them disabled",
 					"Disabled")},
 			},
+			// The values Azure uses when the property is omitted (AzureRM's schema
+			// defaults). Conditions read them, and ForceNew compares with them
+			// when neither the state nor the last read has the property.
 			Defaults: map[string]any{
-				"properties.isHnsEnabled":             false,
-				"properties.isNfsV3Enabled":           false,
-				"properties.supportsHttpsTrafficOnly": true,
+				"properties.dnsEndpointType":                            "Standard",
+				"properties.encryption.requireInfrastructureEncryption": false,
+				"properties.encryption.services.queue.keyType":          "Service",
+				"properties.encryption.services.table.keyType":          "Service",
+				"properties.isHnsEnabled":                               false,
+				"properties.isNfsV3Enabled":                             false,
+				"properties.supportsHttpsTrafficOnly":                   true,
 			},
 			ForceNew: []string{
 				"extendedLocation.name",

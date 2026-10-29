@@ -119,6 +119,9 @@ func TestNewRegistryRejects(t *testing.T) {
 			{Type: "Microsoft.Test/things", Versions: plugins.VersionRange{From: "2018-01-01", Until: "2021-01-01"}},
 			versioned(plugins.Rules{ForceNew: []string{"properties.a"}})[0],
 		},
+		"two equivalent paths for one array": withRules(plugins.Rules{Equivalent: map[string]plugins.Equivalence{
+			"properties.items": plugins.SetIgnoreCase, "properties.items[]": plugins.IgnoreCase,
+		}}),
 	}
 	for name, ps := range cases {
 		if _, err := plugins.NewRegistry(ps...); err == nil {
@@ -340,27 +343,53 @@ func TestValidate(t *testing.T) {
 }
 
 func TestPlanDiffForceNew(t *testing.T) {
-	p := testPlugin(t, plugins.Rules{ForceNew: []string{"properties.zone"}})
+	p := testPlugin(t, plugins.Rules{
+		ForceNew:   []string{"properties.zone", "properties.ip"},
+		Defaults:   map[string]any{"properties.zone": "1"},
+		Equivalent: map[string]plugins.Equivalence{"properties.ip": plugins.IPv4HostAsCIDR32},
+	})
 	zone := func(v any) map[string]any { return props(map[string]any{"zone": v}) }
+	ip := func(v any) map[string]any { return props(map[string]any{"ip": v}) }
 	cases := []struct {
 		name                   string
 		prior, planned, remote map[string]any
 		replace                bool
 	}{
-		{"create", nil, zone("1"), nil, false},
-		{"unchanged", zone("1"), zone("1"), nil, false},
-		{"changed", zone("1"), zone("2"), nil, true},
-		{"unknown", zone("1"), zone(plugins.Unknown), nil, true},
-		{"unknown parent", zone("1"), map[string]any{"properties": plugins.Unknown}, nil, true},
-		{"newly configured", map[string]any{}, zone("1"), nil, true},
-		{"newly configured as remote", map[string]any{}, zone("1"), zone("1"), false},
-		{"no longer configured", zone("1"), props(map[string]any{}), nil, false},
+		{"create", nil, zone("2"), nil, false},
+		{"unchanged", zone("2"), zone("2"), nil, false},
+		{"changed", zone("2"), zone("3"), nil, true},
+		{"changed only in case", zone("a"), zone("A"), nil, false},
+		{"equivalent", ip("203.0.113.4/32"), ip("203.0.113.4"), nil, false},
+		{"unknown", zone("2"), zone(plugins.Unknown), nil, true},
+		{"unknown parent", zone("2"), map[string]any{"properties": plugins.Unknown}, nil, true},
+		{"newly configured", map[string]any{}, zone("2"), nil, true},
+		{"newly configured as remote", map[string]any{}, zone("3"), zone("3"), false},
+		{"newly configured as the default", map[string]any{}, zone("1"), nil, false},
+		{"newly configured over the default", map[string]any{}, zone("1"), zone("2"), true},
+		{"no longer configured", zone("2"), props(map[string]any{}), nil, false},
 	}
 	for _, c := range cases {
 		got := p.PlanDiff(plugins.Diff{Prior: c.prior, Planned: c.planned, Remote: c.remote})
 		if (len(got.Replace) != 0) != c.replace {
 			t.Errorf("%s: Replace = %v, want replace=%v", c.name, got.Replace, c.replace)
 		}
+	}
+}
+
+// TestRemoteDocument checks that the values kept for the next plan are the
+// RemotePaths and ForceNew values, which the prior side reads when the state
+// lacks a property.
+func TestRemoteDocument(t *testing.T) {
+	p := testPlugin(t, plugins.Rules{
+		RemotePaths: []string{"properties.days"},
+		ForceNew:    []string{"properties.zone", "properties.days"},
+	})
+	got := p.RemoteDocument(props(map[string]any{"days": 7.0, "zone": "1", "other": "x"}))
+	if want := props(map[string]any{"days": 7.0, "zone": "1"}); !reflect.DeepEqual(got, want) {
+		t.Errorf("RemoteDocument = %v, want %v", got, want)
+	}
+	if got := testPlugin(t, plugins.Rules{}).RemoteDocument(props(map[string]any{"days": 7.0})); got != nil {
+		t.Errorf("RemoteDocument without RemotePaths or ForceNew = %v, want nil", got)
 	}
 }
 
@@ -620,6 +649,12 @@ func TestPreparePut(t *testing.T) {
 			t.Errorf("%s: body = %v, want %v", c.name, c.body, c.want)
 		}
 	}
+
+	// Strip conditions fall back to remote values, so the update must read them.
+	strip := testPlugin(t, plugins.Rules{Strip: []plugins.StripRule{{Path: "properties.a", When: plugins.Equal("properties.b", true)}}})
+	if !strip.PutNeedsRemote() || testPlugin(t, plugins.Rules{PutDefaults: map[string]any{"properties.a": 1}}).PutNeedsRemote() {
+		t.Error("PutNeedsRemote must hold exactly for KeepRemote, Strip and BeforePut")
+	}
 }
 
 func TestEquivalences(t *testing.T) {
@@ -639,6 +674,10 @@ func TestEquivalences(t *testing.T) {
 		{"json text", plugins.JSONText, `{"a": 1, "b": [2]}`, `{"b":[2],"a":1}`, true},
 		{"json text differs", plugins.JSONText, `{"a": 1}`, `{"a": 2}`, false},
 		{"rfc3339", plugins.RFC3339Equal, "2024-01-02T03:04:05Z", "2024-01-02T04:04:05+01:00", true},
+		{"set reordered and re-cased", plugins.SetIgnoreCase, []any{"Get", "List"}, []any{"list", "get"}, true},
+		{"set differs", plugins.SetIgnoreCase, []any{"Get", "List"}, []any{"get", "delete"}, false},
+		{"set item re-cased", plugins.SetIgnoreCase, "Get", "get", true},
+		{"set of non-strings", plugins.SetIgnoreCase, []any{1.0}, []any{1.0}, false},
 	}
 	for _, c := range cases {
 		if got := c.eq(c.config, c.remote); got != c.want {

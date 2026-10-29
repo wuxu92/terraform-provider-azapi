@@ -13,6 +13,7 @@ package plugins
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -42,6 +43,10 @@ type Plugin struct {
 	forceNew    []path
 	transitions []transitionRule
 	retired     []retirementRule
+	remote      []path
+	putDefaults []pathValue
+	keepRemote  []path
+	strip       []stripRule
 	equivalent  map[string]Equivalence
 	listKeys    map[string]string
 	refs        []rulePath
@@ -61,10 +66,13 @@ type Rules struct {
 	Deprecated map[string]string
 	// Defaults maps a path to the value Azure assumes when the property is
 	// omitted. Value conditions read it for a property that the planned,
-	// remote and prior documents all lack. Array markers are not allowed.
+	// remote and prior documents all lack, and ForceNew compares with it when
+	// the prior and remote documents lack the property. Array markers are not
+	// allowed.
 	Defaults map[string]any
 	// ForceNew lists paths whose planned change requires replacing the
-	// resource. Array markers are not allowed.
+	// resource. Their remote values are kept like RemotePaths. Array markers
+	// are not allowed.
 	ForceNew []string
 	// Requirements are property combinations the API refuses whatever the
 	// prior state, checked in order against the planned document.
@@ -116,6 +124,16 @@ type rulePath struct {
 	raw  string
 }
 
+type pathValue struct {
+	path  path
+	value any
+}
+
+type stripRule struct {
+	path path
+	StripRule
+}
+
 func (p *Plugin) compile() error {
 	if p.Type == "" {
 		return fmt.Errorf("type is empty")
@@ -138,23 +156,45 @@ func (p *Plugin) compile() error {
 		p.refs = append(p.refs, rulePath{kind: kind, raw: raw})
 		return parsed, nil
 	}
-	refs := func(kind string, raws []string, each bool) error {
-		for _, raw := range raws {
-			if _, err := ref(kind, raw, each); err != nil {
-				return err
+	// flatRefs is ref for paths without array markers.
+	flatRefs := func(kind string, raws ...string) ([]path, error) {
+		out := make([]path, len(raws))
+		for i, raw := range raws {
+			parsed, err := ref(kind, raw, false)
+			if err != nil {
+				return nil, err
 			}
+			out[i] = parsed
 		}
-		return nil
+		return out, nil
 	}
-	// valueRefs is refs for a map from flat paths to values that must be set.
-	valueRefs := func(kind string, m map[string]any) error {
+	// valueRefs is flatRefs for a map from paths to values that must be set,
+	// in path order.
+	valueRefs := func(kind string, m map[string]any) ([]pathValue, error) {
+		out := make([]pathValue, 0, len(m))
 		for _, raw := range sortedKeys(m) {
 			if m[raw] == nil {
-				return fmt.Errorf("%s path %q has no value", kind, raw)
+				return nil, fmt.Errorf("%s path %q has no value", kind, raw)
 			}
+			parsed, err := ref(kind, raw, false)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, pathValue{path: parsed, value: m[raw]})
 		}
-		return refs(kind, sortedKeys(m), false)
+		return out, nil
 	}
+	// flatKey returns raw without array markers, the key Equivalent and
+	// ListKeys are looked up by, and fails when another raw path has it.
+	flatKey := func(kind, raw string, seen map[string]string) (string, error) {
+		key := strings.ReplaceAll(raw, "[]", "")
+		if other, dup := seen[key]; dup {
+			return "", fmt.Errorf("%s paths %q and %q both address %q", kind, other, raw, key)
+		}
+		seen[key] = raw
+		return key, nil
+	}
+	var err error
 
 	p.validate = nil
 	for _, raw := range sortedKeys(r.Validate) {
@@ -187,23 +227,19 @@ func (p *Plugin) compile() error {
 		}
 		p.validate = append(p.validate, validateRule{raw: raw, path: parsed, checks: []Check{deprecation(r.Deprecated[raw])}, severity: Warning})
 	}
-	if err := valueRefs("defaults", r.Defaults); err != nil {
+	if _, err := valueRefs("defaults", r.Defaults); err != nil {
 		return err
 	}
-	p.forceNew = make([]path, len(r.ForceNew))
-	for i, raw := range r.ForceNew {
-		parsed, err := ref("force_new", raw, false)
-		if err != nil {
-			return err
-		}
-		p.forceNew[i] = parsed
+	if p.forceNew, err = flatRefs("force_new", r.ForceNew...); err != nil {
+		return err
 	}
 	for i, req := range r.Requirements {
 		if err := req.validate(); err != nil {
 			return fmt.Errorf("requirement %d (%s): %w", i, req.Path, err)
 		}
-		if err := refs("requirement", req.gatePaths(), true); err != nil {
-			return err
+		// validate has parsed every path; record them for the resolve gate.
+		for _, raw := range req.gatePaths() {
+			p.refs = append(p.refs, rulePath{kind: "requirement", raw: raw})
 		}
 	}
 	p.transitions = nil
@@ -234,21 +270,35 @@ func (p *Plugin) compile() error {
 		}
 		p.retired = append(p.retired, retirementRule{path: parsed, Retirement: ret})
 	}
-	if err := refs("remote_paths", r.RemotePaths, false); err != nil {
+	if p.remote, err = flatRefs("remote_paths", r.RemotePaths...); err != nil {
 		return err
 	}
-	if err := valueRefs("put_defaults", r.PutDefaults); err != nil {
-		return err
-	}
-	if err := refs("keep_remote", r.KeepRemote, false); err != nil {
-		return err
-	}
-	for _, s := range r.Strip {
-		if err := refs("strip", append([]string{s.Path}, s.When.paths...), false); err != nil {
-			return err
+	// ForceNew reads the remote value when the prior state lacks the
+	// property, so its paths are kept with the remote values too.
+	for i, raw := range r.ForceNew {
+		if !slices.Contains(r.RemotePaths, raw) {
+			p.remote = append(p.remote, p.forceNew[i])
 		}
 	}
+	if p.putDefaults, err = valueRefs("put_defaults", r.PutDefaults); err != nil {
+		return err
+	}
+	if p.keepRemote, err = flatRefs("keep_remote", r.KeepRemote...); err != nil {
+		return err
+	}
+	p.strip = make([]stripRule, len(r.Strip))
+	for i, s := range r.Strip {
+		parsed, err := ref("strip", s.Path, false)
+		if err != nil {
+			return err
+		}
+		if _, err := flatRefs("strip", s.When.paths...); err != nil {
+			return err
+		}
+		p.strip[i] = stripRule{path: parsed, StripRule: s}
+	}
 	p.equivalent = make(map[string]Equivalence, len(r.Equivalent))
+	seen := make(map[string]string, len(r.Equivalent))
 	for _, raw := range sortedKeys(r.Equivalent) {
 		if r.Equivalent[raw] == nil {
 			return fmt.Errorf("equivalent path %q has no equivalence", raw)
@@ -256,9 +306,14 @@ func (p *Plugin) compile() error {
 		if _, err := ref("equivalent", raw, true); err != nil {
 			return err
 		}
-		p.equivalent[strings.ReplaceAll(raw, "[]", "")] = r.Equivalent[raw]
+		key, err := flatKey("equivalent", raw, seen)
+		if err != nil {
+			return err
+		}
+		p.equivalent[key] = r.Equivalent[raw]
 	}
 	p.listKeys = make(map[string]string, len(r.ListKeys))
+	seen = make(map[string]string, len(r.ListKeys))
 	for _, raw := range sortedKeys(r.ListKeys) {
 		if _, err := ref("list_keys", raw+"[]", true); err != nil {
 			return err
@@ -268,7 +323,11 @@ func (p *Plugin) compile() error {
 				return err
 			}
 		}
-		p.listKeys[strings.ReplaceAll(raw, "[]", "")] = r.ListKeys[raw]
+		key, err := flatKey("list_keys", raw, seen)
+		if err != nil {
+			return err
+		}
+		p.listKeys[key] = r.ListKeys[raw]
 	}
 	return nil
 }

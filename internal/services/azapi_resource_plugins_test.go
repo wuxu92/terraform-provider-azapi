@@ -10,7 +10,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 )
 
-func TestAccGenericResource_resourcePluginsKeyVault(t *testing.T) {
+func TestAccGenericResource_resourcePluginsVaults(t *testing.T) {
 	data := acceptance.BuildTestData(t, "azapi_resource", "test")
 	r := GenericResource{}
 
@@ -27,52 +27,80 @@ func TestAccGenericResource_resourcePluginsKeyVault(t *testing.T) {
       enableRbacAuthorization   = true
       softDeleteRetentionInDays = 7
 `
-	const rbacUpdated = `
-      enableRbacAuthorization   = true
+	// Lowercase enums, an IP without /32 and unordered permissions differ from
+	// what Azure returns only in ways the plugin treats as equivalent, so the
+	// post-apply plan is empty.
+	const networkAcls = `
+      networkAcls = {
+        defaultAction = "deny"
+        bypass        = "azureservices"
+        ipRules       = [{ value = "203.0.113.4" }]
+      }
+`
+	const policies = `
+      enableRbacAuthorization   = false
+      softDeleteRetentionInDays = 7
+      accessPolicies = [{
+        tenantId    = data.azapi_client_config.current.tenant_id
+        objectId    = data.azapi_client_config.current.object_id
+        permissions = { keys = ["List", "Get"] }
+      }]
+` + networkAcls
+	const keepPolicies = `
+      enableRbacAuthorization   = false
       enabledForDeployment      = true
       softDeleteRetentionInDays = 7
-`
+` + networkAcls
 	const retentionChanged = `
-      enableRbacAuthorization   = true
+      enableRbacAuthorization   = false
       enabledForDeployment      = true
       softDeleteRetentionInDays = 30
-`
+` + networkAcls
 	data.ResourceTest(t, r, []resource.TestStep{
 		{
 			// Plugins are opt-in: the embedded bicep schema alone accepts this body.
-			Config:             r.resourcePluginsKeyVault(data, false, invalid),
+			Config:             r.resourcePluginsVaults(data, false, invalid),
 			PlanOnly:           true,
 			ExpectNonEmptyPlan: true,
 		},
 		{
-			Config:   r.resourcePluginsKeyVault(data, true, invalid),
+			Config:   r.resourcePluginsVaults(data, true, invalid),
 			PlanOnly: true,
 			// Findings follow rule path order.
 			ExpectError: regexp.MustCompile(`(?s)not-a-uuid.*Fly.*cannot\s+be\s+false.*must\s+be\s+between\s+7\s+and\s+90`),
 		},
 		{
 			// The API rejects a PUT without accessPolicies; the plugin sends it.
-			Config: r.resourcePluginsKeyVault(data, true, rbac),
+			Config: r.resourcePluginsVaults(data, true, rbac),
 			Check: resource.ComposeTestCheckFunc(
 				check.That(data.ResourceName).ExistsInAzure(r),
+			),
+		},
+		{
+			Config: r.resourcePluginsVaults(data, true, policies),
+			Check: resource.ComposeTestCheckFunc(
+				check.That(data.ResourceName).ExistsInAzure(r),
+				check.That(data.ResourceName).Key("output.properties.accessPolicies.#").HasValue("1"),
 			),
 		},
 		{
 			// Updates keep the remote access policies when the body omits them.
-			Config: r.resourcePluginsKeyVault(data, true, rbacUpdated),
+			Config: r.resourcePluginsVaults(data, true, keepPolicies),
 			Check: resource.ComposeTestCheckFunc(
 				check.That(data.ResourceName).ExistsInAzure(r),
+				check.That(data.ResourceName).Key("output.properties.enabledForDeployment").HasValue("true"),
+				check.That(data.ResourceName).Key("output.properties.accessPolicies.#").HasValue("1"),
 			),
 		},
 		{
-			Config:      r.resourcePluginsKeyVault(data, true, retentionChanged),
+			Config:      r.resourcePluginsVaults(data, true, retentionChanged),
 			PlanOnly:    true,
 			ExpectError: regexp.MustCompile(`(?s)cannot\s+change\s+from\s+7\s+to\s+30`),
 		},
 	})
 }
 
-func (r GenericResource) resourcePluginsKeyVault(data acceptance.TestData, enabled bool, properties string) string {
+func (r GenericResource) resourcePluginsVaults(data acceptance.TestData, enabled bool, properties string) string {
 	return fmt.Sprintf(`
 provider "azapi" {
   enable_resource_plugins = %[2]t
@@ -97,14 +125,20 @@ resource "azapi_resource" "test" {
 %[4]s
     }
   }
+  response_export_values = ["properties.accessPolicies", "properties.enabledForDeployment"]
 }
 `, r.template(data), enabled, data.RandomString, properties)
 }
 
-func TestAccGenericResource_resourcePluginsRoleAssignment(t *testing.T) {
+func TestAccGenericResource_resourcePluginsRoleAssignments(t *testing.T) {
 	data := acceptance.BuildTestData(t, "azapi_resource", "test")
 	r := GenericResource{}
 
+	// The bicep principalType union is open, so schema validation accepts any
+	// string; the plugin flags it.
+	const invalid = `
+      principalType = "Robot"
+`
 	const withCondition = `
       description      = "acceptance test"
       condition        = "@Resource[Microsoft.Storage/storageAccounts/blobServices/containers:name] StringEqualsIgnoreCase 'example'"
@@ -112,7 +146,18 @@ func TestAccGenericResource_resourcePluginsRoleAssignment(t *testing.T) {
 `
 	data.ResourceTest(t, r, []resource.TestStep{
 		{
-			Config: r.resourcePluginsRoleAssignment(data, withCondition),
+			Config:             r.resourcePluginsRoleAssignments(data, false, invalid),
+			PlanOnly:           true,
+			ExpectNonEmptyPlan: true,
+		},
+		{
+			// The plugin is advisory: its findings are warnings, so the plan succeeds.
+			Config:             r.resourcePluginsRoleAssignments(data, true, invalid),
+			PlanOnly:           true,
+			ExpectNonEmptyPlan: true,
+		},
+		{
+			Config: r.resourcePluginsRoleAssignments(data, true, withCondition),
 			Check: resource.ComposeTestCheckFunc(
 				check.That(data.ResourceName).ExistsInAzure(r),
 				check.That(data.ResourceName).Key("output.properties.description").HasValue("acceptance test"),
@@ -121,7 +166,7 @@ func TestAccGenericResource_resourcePluginsRoleAssignment(t *testing.T) {
 		{
 			// The plugin sends null for the removed properties; an update that
 			// omits them leaves them on the role assignment.
-			Config: r.resourcePluginsRoleAssignment(data, ""),
+			Config: r.resourcePluginsRoleAssignments(data, true, ""),
 			Check: resource.ComposeTestCheckFunc(
 				check.That(data.ResourceName).ExistsInAzure(r),
 				check.That(data.ResourceName).Key("output.properties.description").DoesNotExist(),
@@ -131,10 +176,10 @@ func TestAccGenericResource_resourcePluginsRoleAssignment(t *testing.T) {
 	})
 }
 
-func (r GenericResource) resourcePluginsRoleAssignment(data acceptance.TestData, properties string) string {
+func (r GenericResource) resourcePluginsRoleAssignments(data acceptance.TestData, enabled bool, properties string) string {
 	return fmt.Sprintf(`
 provider "azapi" {
-  enable_resource_plugins = true
+  enable_resource_plugins = %[2]t
 }
 
 %[1]s
@@ -144,15 +189,104 @@ data "azapi_client_config" "current" {}
 resource "azapi_resource" "test" {
   type      = "Microsoft.Authorization/roleAssignments@2022-04-01"
   parent_id = azapi_resource.resourceGroup.id
-  name      = uuidv5("url", "acctest-role-assignment-%[2]s")
+  name      = uuidv5("url", "acctest-role-assignment-%[3]s")
   body = {
     properties = {
       principalId      = data.azapi_client_config.current.object_id
       roleDefinitionId = "${data.azapi_client_config.current.subscription_resource_id}/providers/Microsoft.Authorization/roleDefinitions/2a2b9908-6ea1-4ae2-8e65-a410df84e7d1"
-%[3]s
+%[4]s
     }
   }
   response_export_values = ["properties.description", "properties.condition"]
 }
-`, r.template(data), data.RandomString, properties)
+`, r.template(data), enabled, data.RandomString, properties)
+}
+
+func TestAccGenericResource_resourcePluginsStorageAccounts(t *testing.T) {
+	data := acceptance.BuildTestData(t, "azapi_resource", "test")
+	r := GenericResource{}
+
+	// Bicep accepts a private IP rule and largeFileSharesState = Disabled; the
+	// plugin flags both.
+	const invalid = `
+      largeFileSharesState = "Disabled"
+      networkAcls = {
+        defaultAction = "Allow"
+        ipRules       = [{ value = "10.0.0.1", action = "Allow" }]
+      }
+`
+	const infrastructureEncryption = `
+      encryption = {
+        keySource                       = "Microsoft.Storage"
+        requireInfrastructureEncryption = true
+        services = {
+          blob = { enabled = true, keyType = "Account" }
+          file = { enabled = true, keyType = "Account" }
+        }
+      }
+`
+	// The API rejects an update that sends encryption without
+	// requireInfrastructureEncryption; the plugin's KeepRemote resends the
+	// account's value.
+	const encryptionWithoutInfrastructure = `
+      minimumTlsVersion = "TLS1_2"
+      encryption = {
+        keySource = "Microsoft.Storage"
+        services = {
+          blob = { enabled = true, keyType = "Account" }
+          file = { enabled = true, keyType = "Account" }
+        }
+      }
+`
+	data.ResourceTest(t, r, []resource.TestStep{
+		{
+			Config:             r.resourcePluginsStorageAccounts(data, false, invalid),
+			PlanOnly:           true,
+			ExpectNonEmptyPlan: true,
+		},
+		{
+			// The plugin is advisory: its findings are warnings, so the plan succeeds.
+			Config:             r.resourcePluginsStorageAccounts(data, true, invalid),
+			PlanOnly:           true,
+			ExpectNonEmptyPlan: true,
+		},
+		{
+			Config: r.resourcePluginsStorageAccounts(data, true, infrastructureEncryption),
+			Check: resource.ComposeTestCheckFunc(
+				check.That(data.ResourceName).ExistsInAzure(r),
+			),
+		},
+		{
+			Config: r.resourcePluginsStorageAccounts(data, true, encryptionWithoutInfrastructure),
+			Check: resource.ComposeTestCheckFunc(
+				check.That(data.ResourceName).ExistsInAzure(r),
+			),
+		},
+	})
+}
+
+func (r GenericResource) resourcePluginsStorageAccounts(data acceptance.TestData, enabled bool, properties string) string {
+	return fmt.Sprintf(`
+provider "azapi" {
+  enable_resource_plugins = %[2]t
+}
+
+%[1]s
+
+resource "azapi_resource" "test" {
+  type      = "Microsoft.Storage/storageAccounts@2025-06-01"
+  parent_id = azapi_resource.resourceGroup.id
+  name      = "acctestsa%[3]s"
+  location  = azapi_resource.resourceGroup.location
+  body = {
+    kind = "StorageV2"
+    sku = {
+      name = "Standard_LRS"
+    }
+    properties = {
+%[4]s
+    }
+  }
+}
+`, r.template(data), enabled, data.RandomString, properties)
 }

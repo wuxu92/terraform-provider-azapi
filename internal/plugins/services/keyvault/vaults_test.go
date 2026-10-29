@@ -188,16 +188,21 @@ func TestVaultDrift(t *testing.T) {
 	config := map[string]any{"properties": map[string]any{
 		"sku": map[string]any{"name": "standard"},
 		"networkAcls": map[string]any{
-			"ipRules": []any{map[string]any{"value": "203.0.113.4"}, map[string]any{"value": "203.0.113.0/24"}},
+			"defaultAction": "deny",
+			"bypass":        "azureservices",
+			"ipRules":       []any{map[string]any{"value": "203.0.113.4"}, map[string]any{"value": "203.0.113.0/24"}},
 		},
 		"accessPolicies": []any{map[string]any{"permissions": map[string]any{"keys": []any{"Get", "List"}}}},
 	}}
 	remote := map[string]any{"properties": map[string]any{
 		"sku": map[string]any{"name": "Standard"},
 		"networkAcls": map[string]any{
-			"ipRules": []any{map[string]any{"value": "203.0.113.0/24"}, map[string]any{"value": "203.0.113.4/32"}},
+			"defaultAction": "Deny",
+			"bypass":        "AzureServices",
+			"ipRules":       []any{map[string]any{"value": "203.0.113.0/24"}, map[string]any{"value": "203.0.113.4/32"}},
 		},
-		"accessPolicies": []any{map[string]any{"permissions": map[string]any{"keys": []any{"get", "list"}}}},
+		// Permissions come back re-cased and in another order.
+		"accessPolicies": []any{map[string]any{"permissions": map[string]any{"keys": []any{"list", "get"}}}},
 	}}
 	option := utils.UpdateJsonOption{Equivalent: p.Equivalent, ListUniqueIdProperty: p.ListKeys()}
 	// ipRules come back reordered and with a /32 suffix; the list key matches

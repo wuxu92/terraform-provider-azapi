@@ -27,11 +27,11 @@ provider "azapi" {
 }
 ```
 
-Setting `schema_validation_enabled = false` on a resource also turns off its plugin validation.
+Setting `schema_validation_enabled = false` on a resource also turns off its plugin validation: the rules listed under Validation below. Plan-time checks, replacement, request adjustments and drift rules still apply. Terraform checks the embedded schema before it configures the provider, so a configuration with schema errors reports those first, and plugin findings appear once they are fixed. `terraform validate` never runs plugins.
 
 Plugin findings are reported as errors and replacement is planned when a plugin is enforced for the resource type. An advisory plugin reports the same findings as warnings and does not plan replacement. Some findings are warnings in either mode. Because `body` is a single attribute, Terraform shows `body` as the attribute that forces replacement; the provider adds a warning naming the property that caused it.
 
-Plan-time checks also see values from the last read of the resource for the properties a plugin needs, such as a Key Vault retention period set outside Terraform. With `terraform plan -refresh=false`, those values can be stale.
+Plan-time checks and replacement decisions also see values from the last read of the resource for the properties a plugin needs, such as a Key Vault retention period set outside Terraform. So adding a property to the configuration with the value the resource already has, or the value Azure uses when it is omitted, does not plan a replacement. With `terraform plan -refresh=false`, those values can be stale. A value that differs from the current one only in letter case, or that is equivalent to it as described under Drift, does not count as a change.
 
 ## Covered resource types
 
@@ -49,15 +49,19 @@ Validation:
 Plan-time checks:
 
 - `properties.conditionVersion` requires `properties.condition`.
-- Warning: when `properties.delegatedManagedIdentityResourceId` names an identity in another tenant, Azure returns 404 when reading the role assignment unless the request names that tenant, and Terraform drops the role assignment from state. Set `read_query_parameters = { tenantId = ["<identity tenant ID>"] }`.
+- Warning, whenever `properties.delegatedManagedIdentityResourceId` is set: if it names an identity in another tenant, Azure returns 404 when reading the role assignment unless the request names that tenant, and Terraform drops the role assignment from state. Set `read_query_parameters = { tenantId = ["<identity tenant ID>"] }` in that case. The plugin cannot tell which tenant the identity is in, so the warning also appears for an identity in the same tenant.
 
 Replacement (warning only while advisory):
 
-- Changes to `properties.principalId`.
+- Changes to `properties.principalId`, other than in letter case.
 
 Request adjustments:
 
 - An update sends `null` for `properties.description`, `properties.condition` and `properties.conditionVersion` when the configuration omits them and the role assignment has them, so removing them from the configuration clears them in Azure.
+
+Drift:
+
+- `properties.principalId` is compared case-insensitively.
 
 ### Microsoft.KeyVault/vaults (API versions 2019-09-01 and later, enforced)
 
@@ -84,7 +88,8 @@ Request adjustments:
 
 Drift:
 
-- `properties.sku.name`, subnet IDs in `properties.networkAcls.virtualNetworkRules` and access policy permissions are compared case-insensitively.
+- `properties.sku.name`, `properties.networkAcls.defaultAction`, `properties.networkAcls.bypass` and subnet IDs in `properties.networkAcls.virtualNetworkRules` are compared case-insensitively.
+- Access policy permission lists (`keys`, `secrets`, `certificates`, `storage`) are compared as sets, ignoring order and case.
 - An IP rule `203.0.113.4` matches `203.0.113.4/32`, and IP rules and virtual network rules match by value and ID regardless of order, unless `list_unique_id_property` says otherwise.
 
 ### Microsoft.Storage/storageAccounts (API versions 2023-05-01 and later, advisory)
@@ -116,7 +121,7 @@ Plan-time checks:
 
 Replacement (warning only while advisory):
 
-- Changes to `extendedLocation.name`, `properties.isHnsEnabled`, `properties.isNfsV3Enabled`, `properties.dnsEndpointType`, `properties.encryption.requireInfrastructureEncryption`, and the queue and table `keyType`.
+- Changes to `extendedLocation.name`, `properties.isHnsEnabled`, `properties.isNfsV3Enabled`, `properties.dnsEndpointType`, `properties.encryption.requireInfrastructureEncryption`, and the queue and table `keyType`. Adding one of these properties to the configuration replaces the account only when the value differs from the account's. When Azure does not report the property, the account's value is taken to be `Standard` for `dnsEndpointType`, `Service` for the `keyType`s, and `false` for `isHnsEnabled`, `isNfsV3Enabled` and `requireInfrastructureEncryption`.
 - A `kind` change other than `Storage` or `BlobStorage` to `StorageV2`.
 - A `sku.name` tier change (`Standard` / `Premium`), or a replication change across the zonal boundary other than to its migration pair (`LRS`/`ZRS`, `GRS`/`GZRS`, `RAGRS`/`RAGZRS`).
 - Any change of a `Locked` immutability policy state.

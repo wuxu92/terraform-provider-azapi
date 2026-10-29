@@ -2,7 +2,6 @@ package plugins
 
 import (
 	"fmt"
-	"reflect"
 	"regexp"
 	"strings"
 )
@@ -37,11 +36,11 @@ func (c Condition) holds(s scope) (bool, bool) {
 
 // scope is what conditions and message placeholders read: the document, the
 // array element a ForEach requirement is visiting, and the fallback for an
-// absent value.
+// absent value at a path (raw is the path as written).
 type scope struct {
 	doc      map[string]any
 	elem     any
-	fallback func(raw string) any
+	fallback func(p path, raw string) any
 }
 
 // ref is a path a condition reads. A path starting with "." is relative to the
@@ -75,8 +74,8 @@ func (r ref) get(s scope) any {
 // value is get, falling back for an absent or null value.
 func (r ref) value(s scope) any {
 	v := r.get(s)
-	if v == nil && !r.relative && s.fallback != nil {
-		v = s.fallback(r.raw)
+	if v == nil && r.err == nil && !r.relative && s.fallback != nil {
+		v = s.fallback(r.path, r.raw)
 	}
 	return v
 }
@@ -228,33 +227,13 @@ func Empty(path string) Condition {
 // And holds when every condition holds. It is not known when any condition is
 // not known.
 func And(conditions ...Condition) Condition {
-	return Condition{paths: conditionPaths(conditions), eval: func(s scope) (bool, bool) {
-		all := true
-		for _, c := range conditions {
-			holds, known := c.holds(s)
-			if !known {
-				return false, false
-			}
-			all = all && holds
-		}
-		return all, true
-	}}
+	return countHolding(conditions, func(n int) bool { return n == len(conditions) })
 }
 
 // Or holds when any condition holds. It is not known when any condition is not
 // known.
 func Or(conditions ...Condition) Condition {
-	return Condition{paths: conditionPaths(conditions), eval: func(s scope) (bool, bool) {
-		anyHolds := false
-		for _, c := range conditions {
-			holds, known := c.holds(s)
-			if !known {
-				return false, false
-			}
-			anyHolds = anyHolds || holds
-		}
-		return anyHolds, true
-	}}
+	return countHolding(conditions, func(n int) bool { return n > 0 })
 }
 
 // Not negates c.
@@ -272,9 +251,15 @@ func countPresent(paths []string, fn func(n int) bool) Condition {
 	for i, p := range paths {
 		present[i] = Present(p)
 	}
-	return Condition{paths: paths, eval: func(s scope) (bool, bool) {
+	return countHolding(present, fn)
+}
+
+// countHolding holds when fn holds for the number of conditions that hold. It
+// is not known when any condition is not known.
+func countHolding(conditions []Condition, fn func(n int) bool) Condition {
+	return Condition{paths: conditionPaths(conditions), eval: func(s scope) (bool, bool) {
 		n := 0
-		for _, c := range present {
+		for _, c := range conditions {
 			holds, known := c.holds(s)
 			if !known {
 				return false, false
@@ -424,7 +409,7 @@ func (r Requirement) validate() error {
 
 // checkRequirements evaluates the requirements that apply to d against the
 // planned document, in order.
-func checkRequirements(d Diff, requirements []Requirement, fallback func(string) any) []Finding {
+func checkRequirements(d Diff, requirements []Requirement, fallback func(path, string) any) []Finding {
 	var out []Finding
 	for _, r := range requirements {
 		if !r.On.applies(d.Prior == nil) {
@@ -470,47 +455,4 @@ func expandPaths(message string, s scope) string {
 		}
 		return display(v)
 	})
-}
-
-// display formats a value for a message: strings unquoted, scalars as JSON
-// would print them, composites by kind.
-func display(v any) string {
-	switch v := v.(type) {
-	case string:
-		return v
-	case []any, map[string]any:
-		return describe(v)
-	}
-	return fmt.Sprint(v)
-}
-
-// jsonValue converts Go integers to float64, the type encoding/json decodes
-// numbers to.
-func jsonValue(v any) any {
-	switch n := v.(type) {
-	case int:
-		return float64(n)
-	case int32:
-		return float64(n)
-	case int64:
-		return float64(n)
-	}
-	return v
-}
-
-func equalValue(v, want any) bool {
-	if w, ok := want.(string); ok {
-		s, ok := v.(string)
-		return ok && strings.EqualFold(s, w)
-	}
-	return reflect.DeepEqual(v, want)
-}
-
-func equalFoldAny(s string, values ...string) bool {
-	for _, v := range values {
-		if strings.EqualFold(s, v) {
-			return true
-		}
-	}
-	return false
 }

@@ -67,27 +67,23 @@ func (p *Plugin) Resolve(def *aztypes.ResourceType) []error {
 
 func acceptsAny(types []aztypes.TypeBase, v any) bool {
 	for _, t := range types {
-		if accepts(t, v) {
-			return true
+		for _, variant := range variants(t) {
+			if accepts(variant, v) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-// accepts reports whether the bicep type t admits the JSON value v. String
-// patterns and lengths are not checked.
+// accepts reports whether the bicep type t, not a union, admits the JSON
+// value v. String patterns and lengths are not checked.
 func accepts(t aztypes.TypeBase, v any) bool {
 	switch t := t.(type) {
 	case *aztypes.AnyType:
 		return true
 	case *aztypes.StringLiteralType:
 		return v == t.Value
-	case *aztypes.UnionType:
-		for _, element := range t.Elements {
-			if accepts(deref(element), v) {
-				return true
-			}
-		}
 	case *aztypes.StringType:
 		_, ok := v.(string)
 		return ok
@@ -133,23 +129,21 @@ func resolve(t aztypes.TypeBase, p path) []aztypes.TypeBase {
 // resource envelope, unions and discriminated objects.
 func properties(t aztypes.TypeBase, key string) []aztypes.TypeBase {
 	var out []aztypes.TypeBase
-	switch t := t.(type) {
-	case *aztypes.ResourceType:
-		return properties(deref(t.Body), key)
-	case *aztypes.ObjectType:
-		if prop, ok := t.Properties[key]; ok {
-			out = appendType(out, deref(prop.Type))
-		}
-	case *aztypes.DiscriminatedObjectType:
-		if prop, ok := t.BaseProperties[key]; ok {
-			out = appendType(out, deref(prop.Type))
-		}
-		for _, element := range t.Elements {
-			out = append(out, properties(deref(element), key)...)
-		}
-	case *aztypes.UnionType:
-		for _, element := range t.Elements {
-			out = append(out, properties(deref(element), key)...)
+	for _, variant := range variants(t) {
+		switch v := variant.(type) {
+		case *aztypes.ResourceType:
+			out = append(out, properties(deref(v.Body), key)...)
+		case *aztypes.ObjectType:
+			if prop, ok := v.Properties[key]; ok {
+				out = appendType(out, deref(prop.Type))
+			}
+		case *aztypes.DiscriminatedObjectType:
+			if prop, ok := v.BaseProperties[key]; ok {
+				out = appendType(out, deref(prop.Type))
+			}
+			for _, element := range v.Elements {
+				out = append(out, properties(deref(element), key)...)
+			}
 		}
 	}
 	return out
@@ -158,12 +152,9 @@ func properties(t aztypes.TypeBase, key string) []aztypes.TypeBase {
 // items returns the element types of the array types t stands for.
 func items(t aztypes.TypeBase) []aztypes.TypeBase {
 	var out []aztypes.TypeBase
-	switch t := t.(type) {
-	case *aztypes.ArrayType:
-		out = appendType(out, deref(t.ItemType))
-	case *aztypes.UnionType:
-		for _, element := range t.Elements {
-			out = append(out, items(deref(element))...)
+	for _, variant := range variants(t) {
+		if array, ok := variant.(*aztypes.ArrayType); ok {
+			out = appendType(out, deref(array.ItemType))
 		}
 	}
 	return out
@@ -171,17 +162,26 @@ func items(t aztypes.TypeBase) []aztypes.TypeBase {
 
 // literals returns the string literal values t declares.
 func literals(t aztypes.TypeBase) []string {
-	switch t := t.(type) {
-	case *aztypes.StringLiteralType:
-		return []string{t.Value}
-	case *aztypes.UnionType:
-		var out []string
-		for _, element := range t.Elements {
-			out = append(out, literals(deref(element))...)
+	var out []string
+	for _, variant := range variants(t) {
+		if literal, ok := variant.(*aztypes.StringLiteralType); ok {
+			out = append(out, literal.Value)
 		}
-		return out
 	}
-	return nil
+	return out
+}
+
+// variants returns the members of t, flattened, when t is a union, else t.
+func variants(t aztypes.TypeBase) []aztypes.TypeBase {
+	union, ok := t.(*aztypes.UnionType)
+	if !ok {
+		return appendType(nil, t)
+	}
+	var out []aztypes.TypeBase
+	for _, element := range union.Elements {
+		out = append(out, variants(deref(element))...)
+	}
+	return out
 }
 
 func deref(ref *aztypes.TypeReference) aztypes.TypeBase {
