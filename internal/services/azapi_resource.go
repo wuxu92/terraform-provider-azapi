@@ -690,7 +690,7 @@ func (r *AzapiResource) ModifyPlan(ctx context.Context, request resource.ModifyP
 			}
 			option.IgnoreOtherItemsInList = m
 		}
-		remoteBody := utils.UpdateObject(configBody, responseBody, option)
+		remoteBody := utils.UpdateObject(configBody, responseBody, withPluginDrift(option, r.resourcePlugin(plan.Type.ValueString())))
 		// suppress the change if the remote body is equal to the config body
 		if reflect.DeepEqual(remoteBody, configBody) {
 			plan.Body = state.Body
@@ -786,11 +786,16 @@ func (r *AzapiResource) ModifyPlan(ctx context.Context, request resource.ModifyP
 
 	if p := r.resourcePlugin(plan.Type.ValueString()); p != nil {
 		if planned, ok := pluginDocument(plan, plan.Body); ok {
-			var prior map[string]any
+			d := plugins.Diff{Planned: planned}
 			if state != nil {
-				prior, _ = pluginDocument(state, state.Body)
+				d.Prior, _ = pluginDocument(state, state.Body)
+				remote, diags := pluginRemote(ctx, request.Private)
+				if response.Diagnostics.Append(diags...); response.Diagnostics.HasError() {
+					return
+				}
+				d.Remote = remote
 			}
-			result := p.PlanDiff(plugins.Diff{Prior: prior, Planned: planned})
+			result := p.PlanDiff(d)
 			addPluginFindings(&response.Diagnostics, p, result.Findings)
 			addPluginReplacements(&response.Diagnostics, &response.RequiresReplace, p, result.Replace)
 			if response.Diagnostics.HasError() {
@@ -988,9 +993,10 @@ func (r *AzapiResource) CreateUpdate(ctx context.Context, requestConfig tfsdk.Co
 		}
 	}
 
-	if p := r.resourcePlugin(plan.Type.ValueString()); p != nil && p.Rules.BeforePut != nil {
+	plugin := r.resourcePlugin(plan.Type.ValueString())
+	if plugin != nil {
 		put := plugins.Put{Body: body}
-		if !isNewResource {
+		if !isNewResource && plugin.PutNeedsRemote() {
 			if existing == nil {
 				requestOptions := clients.RequestOptions{
 					Headers:         common.AsMapOfString(plan.ReadHeaders),
@@ -1003,7 +1009,7 @@ func (r *AzapiResource) CreateUpdate(ctx context.Context, requestConfig tfsdk.Co
 			}
 			put.Remote, _ = existing.(map[string]interface{})
 		}
-		p.Rules.BeforePut(&put)
+		plugin.PreparePut(&put)
 	}
 
 	// create/update the resource
@@ -1144,6 +1150,7 @@ func (r *AzapiResource) CreateUpdate(ctx context.Context, requestConfig tfsdk.Co
 	}
 	diagnostics.Append(responseState.Set(ctx, plan)...)
 	diagnostics.Append(ignoreBodyChangesPrivateMgr.Set(ctx, privateData, common.AsStringList(config.IgnoreBodyChanges))...)
+	diagnostics.Append(setPluginRemote(ctx, privateData, plugin, responseBody)...)
 
 	if plan.SensitiveBodyVersion.IsNull() {
 		writeOnlyBytes, err := dynamic.ToJSON(config.SensitiveBody)
@@ -1200,6 +1207,10 @@ func (r *AzapiResource) Read(ctx context.Context, request resource.ReadRequest, 
 			return
 		}
 		response.Diagnostics.AddError("Failed to retrieve resource", fmt.Errorf("reading %s: %+v", id, err).Error())
+		return
+	}
+	plugin := r.resourcePlugin(model.Type.ValueString())
+	if response.Diagnostics.Append(setPluginRemote(ctx, response.Private, plugin, responseBody)...); response.Diagnostics.HasError() {
 		return
 	}
 
@@ -1288,7 +1299,7 @@ func (r *AzapiResource) Read(ctx context.Context, request resource.ReadRequest, 
 		}
 		option.IgnoreOtherItemsInList = m
 	}
-	body := utils.UpdateObject(requestBody, responseBody, option)
+	body := utils.UpdateObject(requestBody, responseBody, withPluginDrift(option, plugin))
 
 	data, err := json.Marshal(body)
 	if err != nil {

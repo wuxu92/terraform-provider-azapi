@@ -3,35 +3,68 @@ package plugins
 import (
 	"fmt"
 	"strings"
+	"time"
 )
 
 // ValueState is one side of a planned change to a single property.
 type ValueState struct {
-	// Value is the string value; empty unless Set.
+	// Raw is the value in its encoding/json shape; nil unless Set.
+	Raw any
+	// Value is Raw formatted for messages; empty unless Set.
 	Value string
-	// Set is true when the property holds a known, non-null string.
+	// Set is true when the property holds a known, non-null value.
 	Set bool
 	// Unknown is true when the planned value won't be known until apply.
 	Unknown bool
 	// Creating is true on the prior side when the resource is being created.
 	Creating bool
+	// Removed is true on the planned side when the plan omits a property the
+	// prior side has.
+	Removed bool
 }
 
 // ValueMatch selects the prior or planned side of a Transition.
 type ValueMatch func(ValueState) bool
 
-// Is matches a known value equal to one of values, ignoring case.
-func Is(values ...string) ValueMatch {
-	return func(s ValueState) bool { return s.Set && equalFoldAny(s.Value, values...) }
+// Is matches a known value equal to one of values: strings ignoring case, Go
+// integers as JSON numbers, booleans exactly.
+func Is(values ...any) ValueMatch {
+	want := make([]any, len(values))
+	for i, v := range values {
+		want[i] = jsonValue(v)
+	}
+	return func(s ValueState) bool {
+		if !s.Set {
+			return false
+		}
+		for _, w := range want {
+			if equalValue(s.Raw, w) {
+				return true
+			}
+		}
+		return false
+	}
 }
 
-// IsNot matches a known value equal to none of values, ignoring case.
-func IsNot(values ...string) ValueMatch {
-	return func(s ValueState) bool { return s.Set && !equalFoldAny(s.Value, values...) }
+// IsNot matches a known value equal to none of values, compared as Is does.
+func IsNot(values ...any) ValueMatch {
+	is := Is(values...)
+	return func(s ValueState) bool { return s.Set && !is(s) }
 }
+
+var (
+	// IsTrue matches the boolean true.
+	IsTrue = Is(true)
+	// IsFalse matches the boolean false.
+	IsFalse = Is(false)
+)
+
+// IsSet matches a known, non-null value.
+var IsSet ValueMatch = func(s ValueState) bool { return s.Set }
 
 // Unset matches a prior side without a value: the resource is being created,
-// or the previous configuration did not set the property.
+// or neither the previous configuration nor the remote values have the
+// property.
 var Unset ValueMatch = func(s ValueState) bool { return !s.Set }
 
 // Creating matches the prior side when the resource is being created.
@@ -39,6 +72,60 @@ var Creating ValueMatch = func(s ValueState) bool { return s.Creating }
 
 // IsUnknownValue matches a planned value that won't be known until apply.
 var IsUnknownValue ValueMatch = func(s ValueState) bool { return s.Unknown }
+
+// Removed matches a planned side that omits a property the prior side has.
+// Removals reach only transitions whose To is set, so rules that leave To nil
+// never see them.
+var Removed ValueMatch = func(s ValueState) bool { return s.Removed }
+
+// ChangeMatch matches the prior and planned sides together.
+type ChangeMatch func(prior, planned ValueState) bool
+
+// Decreased matches a number that gets smaller.
+var Decreased ChangeMatch = func(prior, planned ValueState) bool {
+	a, b, ok := numbers(prior, planned)
+	return ok && b < a
+}
+
+// Increased matches a number that gets larger.
+var Increased ChangeMatch = func(prior, planned ValueState) bool {
+	a, b, ok := numbers(prior, planned)
+	return ok && b > a
+}
+
+// Downgrade matches a string that moves earlier in order, ignoring case, e.g.
+// Downgrade("Basic", "Standard", "Premium"). Values not in order never match.
+func Downgrade(order ...string) ChangeMatch {
+	return func(prior, planned ValueState) bool {
+		from, to := rank(order, prior), rank(order, planned)
+		return from >= 0 && to >= 0 && to < from
+	}
+}
+
+// Upgrade matches a string that moves later in order, ignoring case.
+func Upgrade(order ...string) ChangeMatch {
+	return func(prior, planned ValueState) bool {
+		from, to := rank(order, prior), rank(order, planned)
+		return from >= 0 && to >= 0 && to > from
+	}
+}
+
+func numbers(prior, planned ValueState) (a, b float64, ok bool) {
+	a, okA := prior.Raw.(float64)
+	b, okB := planned.Raw.(float64)
+	return a, b, okA && okB
+}
+
+func rank(order []string, s ValueState) int {
+	if v, ok := s.Raw.(string); ok {
+		for i, o := range order {
+			if strings.EqualFold(v, o) {
+				return i
+			}
+		}
+	}
+	return -1
+}
 
 // Outcome is what a matching Transition does with a change. The zero value is
 // invalid, so a Transition without an Outcome fails NewRegistry.
@@ -51,30 +138,66 @@ const (
 	Reject
 	// Replace plans a replacement: the API cannot apply the change in place.
 	Replace
+	// Warn reports a warning finding: the API accepts the change, but not with
+	// the effect the configuration suggests.
+	Warn
 )
 
-// Transition is a rule for a change of one string property. From and To match
-// the prior and planned sides; nil matches anything.
+// Transition is a rule for a change of one property. From and To match the
+// prior and planned sides, Change matches both together; nil matches anything.
 type Transition struct {
 	From, To ValueMatch
+	Change   ChangeMatch
 	Outcome  Outcome
 	// Message reads as a predicate on the property; {from} and {to} are
-	// replaced by the prior and planned values. Required for Reject and
-	// Replace.
+	// replaced by the prior and planned values. Required unless Outcome is
+	// Allow.
 	Message string
+}
+
+// Immutable rejects any change once the property has a value; a planned value
+// that is not known yet is allowed.
+func Immutable(message string) []Transition {
+	return []Transition{
+		{To: IsUnknownValue, Outcome: Allow},
+		{From: IsSet, Outcome: Reject, Message: message},
+	}
+}
+
+// OneWay applies outcome to a change from `from` to `to`, e.g.
+// OneWay(true, false, Replace, "…").
+func OneWay(from, to any, outcome Outcome, message string) Transition {
+	return Transition{From: Is(from), To: Is(to), Outcome: outcome, Message: message}
+}
+
+// NoDecrease applies outcome to a number that gets smaller.
+func NoDecrease(outcome Outcome, message string) Transition {
+	return Transition{Change: Decreased, Outcome: outcome, Message: message}
+}
+
+// NoDowngrade applies outcome to a string that moves earlier in order.
+func NoDowngrade(order []string, outcome Outcome, message string) Transition {
+	return Transition{Change: Downgrade(order...), Outcome: outcome, Message: message}
 }
 
 func (t Transition) validate() error {
 	switch t.Outcome {
 	case Allow:
 		return nil
-	case Reject, Replace:
+	case Reject, Replace, Warn:
 		if t.Message == "" {
 			return fmt.Errorf("message is empty")
 		}
 		return nil
 	}
-	return fmt.Errorf("outcome is not Allow, Reject or Replace")
+	return fmt.Errorf("outcome is not Allow, Reject, Replace or Warn")
+}
+
+func (t Transition) matches(prior, planned ValueState) bool {
+	if planned.Removed && t.To == nil {
+		return false
+	}
+	return (t.From == nil || t.From(prior)) && (t.To == nil || t.To(planned)) && (t.Change == nil || t.Change(prior, planned))
 }
 
 type transitionRule struct {
@@ -85,38 +208,91 @@ type transitionRule struct {
 
 // check applies the first transition matching the change of the property, or
 // allows the change when none matches. Nothing is checked when the property is
-// unchanged (ignoring case) or absent from the plan.
-func (r transitionRule) check(d Diff) DiffResult {
-	planned := valueState(d.Planned, r.path)
-	if !planned.Set && !planned.Unknown {
-		return DiffResult{}
-	}
-	prior := valueState(d.Prior, r.path)
+// unchanged (strings ignoring case), or absent from both sides.
+func (r transitionRule) check(d Diff, out *DiffResult) {
+	planned := valueState(lookupValue(d.Planned, r.path))
+	prior := valueState(d.priorValue(r.path))
 	prior.Creating = d.Prior == nil
-	if prior.Set && planned.Set && strings.EqualFold(prior.Value, planned.Value) {
-		return DiffResult{}
+	switch {
+	case planned.Unknown:
+	case planned.Set:
+		if prior.Set && equalValue(planned.Raw, prior.Raw) {
+			return
+		}
+	case prior.Set:
+		planned.Removed = true
+	default:
+		return
 	}
 	for _, t := range r.transitions {
-		if (t.From != nil && !t.From(prior)) || (t.To != nil && !t.To(planned)) {
+		if !t.matches(prior, planned) {
 			continue
 		}
 		finding := Finding{Path: r.raw, Message: strings.NewReplacer("{from}", prior.Value, "{to}", planned.Value).Replace(t.Message)}
 		switch t.Outcome {
 		case Reject:
-			return DiffResult{Findings: []Finding{finding}}
+			out.Findings = append(out.Findings, finding)
+		case Warn:
+			finding.Severity = Warning
+			out.Findings = append(out.Findings, finding)
 		case Replace:
-			return DiffResult{Replace: []Finding{finding}}
+			out.Replace = append(out.Replace, finding)
 		}
-		return DiffResult{}
+		return
 	}
-	return DiffResult{}
 }
 
-func valueState(doc map[string]any, p path) ValueState {
-	v, _ := p.lookup(doc)
-	if IsUnknown(v) {
+func valueState(v any) ValueState {
+	switch {
+	case IsUnknown(v):
 		return ValueState{Unknown: true}
+	case v == nil:
+		return ValueState{}
 	}
-	s, ok := v.(string)
-	return ValueState{Value: s, Set: ok}
+	return ValueState{Raw: v, Value: display(v), Set: true}
+}
+
+// Retirement is a value Azure no longer accepts for new configurations.
+type Retirement struct {
+	Path   string
+	Values []string
+	// Since is the date (YYYY-MM-DD) the retirement takes effect; empty means
+	// it already has.
+	Since string
+	// Message explains the retirement, e.g. "use TLS1_2".
+	Message string
+}
+
+func (r Retirement) validate() error {
+	if len(r.Values) == 0 || r.Message == "" {
+		return fmt.Errorf("values and message must be set")
+	}
+	if r.Since != "" {
+		if _, err := time.Parse(time.DateOnly, r.Since); err != nil {
+			return fmt.Errorf("since: %w", err)
+		}
+	}
+	return nil
+}
+
+type retirementRule struct {
+	path path
+	Retirement
+}
+
+// check reports a planned retired value on or after Since: an error when the
+// plan introduces it, a warning when the prior side already has it.
+func (r retirementRule) check(d Diff, today string, out *DiffResult) {
+	if r.Since > today {
+		return
+	}
+	planned, _ := lookupValue(d.Planned, r.path).(string)
+	if !equalFoldAny(planned, r.Values...) {
+		return
+	}
+	finding := Finding{Path: r.Path, Message: fmt.Sprintf("is %s, which is retired: %s", planned, r.Message)}
+	if prior, _ := d.priorValue(r.path).(string); strings.EqualFold(prior, planned) {
+		finding.Severity = Warning
+	}
+	out.Findings = append(out.Findings, finding)
 }

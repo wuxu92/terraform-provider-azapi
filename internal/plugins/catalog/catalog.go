@@ -2,13 +2,17 @@
 package catalog
 
 import (
+	"slices"
+
 	"github.com/Azure/terraform-provider-azapi/internal/plugins"
-	"github.com/Azure/terraform-provider-azapi/internal/plugins/keyvault"
-	"github.com/Azure/terraform-provider-azapi/internal/plugins/storage"
+	"github.com/Azure/terraform-provider-azapi/internal/plugins/services/authorization"
+	"github.com/Azure/terraform-provider-azapi/internal/plugins/services/keyvault"
+	"github.com/Azure/terraform-provider-azapi/internal/plugins/services/storage"
 )
 
-// Registry holds every built-in plugin.
-var Registry = plugins.MustNewRegistry(
-	keyvault.Vaults(),
-	storage.StorageAccounts(),
-)
+// Registry holds every built-in plugin, one Plugins() call per service.
+var Registry = plugins.MustNewRegistry(slices.Concat(
+	authorization.Plugins(),
+	keyvault.Plugins(),
+	storage.Plugins(),
+)...)

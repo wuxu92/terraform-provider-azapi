@@ -42,6 +42,15 @@ func (p path) hasEach() bool {
 	return false
 }
 
+// parseFlatPath parses a path without array markers.
+func parseFlatPath(raw string) (path, error) {
+	p, err := parsePath(raw)
+	if err == nil && p.hasEach() {
+		err = fmt.Errorf("path %q must not contain []", raw)
+	}
+	return p, err
+}
+
 // visit calls fn with the concrete location and value of every value p
 // addresses in doc. Nothing below an unknown value is visited: it cannot be
 // checked before apply.
@@ -103,8 +112,8 @@ func (p path) lookup(doc any) (any, bool) {
 // whether every segment is present. A path through an unknown value yields
 // Unknown. It is meant for CustomizeDiff and BeforePut implementations.
 func Value(doc map[string]any, rawPath string) (any, bool) {
-	p, err := parsePath(rawPath)
-	if err != nil || p.hasEach() {
+	p, err := parseFlatPath(rawPath)
+	if err != nil {
 		return nil, false
 	}
 	return p.lookup(doc)
