@@ -29,13 +29,31 @@ type CheckFunc func(v any) error
 
 func (f CheckFunc) Check(v any) error { return f(v) }
 
-// StringLength accepts strings of min to max characters.
-func StringLength(minLength, maxLength int) Check {
+// stringCheck accepts strings that also pass check.
+func stringCheck(check func(s string) error) Check {
 	return CheckFunc(func(v any) error {
 		s, err := asString(v)
 		if err != nil {
 			return err
 		}
+		return check(s)
+	})
+}
+
+// stringIs accepts strings for which ok holds. message states the rule, and
+// the error appends the value, e.g. `must be a UUID, got "x"`.
+func stringIs(ok func(s string) bool, message string) Check {
+	return stringCheck(func(s string) error {
+		if !ok(s) {
+			return fmt.Errorf("%s, got %q", message, s)
+		}
+		return nil
+	})
+}
+
+// StringLength accepts strings of min to max characters.
+func StringLength(minLength, maxLength int) Check {
+	return stringCheck(func(s string) error {
 		if n := utf8.RuneCountInString(s); n < minLength || n > maxLength {
 			return fmt.Errorf("must be between %d and %d characters long, got %d", minLength, maxLength, n)
 		}
@@ -46,33 +64,14 @@ func StringLength(minLength, maxLength int) Check {
 // StringMatch accepts strings matching pattern. message states the rule, e.g.
 // "must start with a letter".
 func StringMatch(pattern, message string) Check {
-	re := regexp.MustCompile(pattern)
-	return CheckFunc(func(v any) error {
-		s, err := asString(v)
-		if err != nil {
-			return err
-		}
-		if !re.MatchString(s) {
-			return fmt.Errorf("%s, got %q", message, s)
-		}
-		return nil
-	})
+	return stringIs(regexp.MustCompile(pattern).MatchString, message)
 }
 
 // StringNotMatch accepts strings not matching pattern. message states the
 // rule, e.g. "must not end with a period".
 func StringNotMatch(pattern, message string) Check {
 	re := regexp.MustCompile(pattern)
-	return CheckFunc(func(v any) error {
-		s, err := asString(v)
-		if err != nil {
-			return err
-		}
-		if re.MatchString(s) {
-			return fmt.Errorf("%s, got %q", message, s)
-		}
-		return nil
-	})
+	return stringIs(func(s string) bool { return !re.MatchString(s) }, message)
 }
 
 // IntBetween accepts whole numbers from min to max.
@@ -146,15 +145,10 @@ func FloatBetween(minValue, maxValue float64) Check {
 // integers as JSON numbers, bools exactly. reason explains why, e.g.
 // "purge protection cannot be disabled once enabled".
 func Forbid(reason string, values ...any) Check {
-	forbidden := make([]any, len(values))
-	for i, value := range values {
-		forbidden[i] = jsonValue(value)
-	}
+	forbidden := jsonValues(values)
 	return CheckFunc(func(v any) error {
-		for _, value := range forbidden {
-			if equalValue(v, value) {
-				return fmt.Errorf("cannot be %s: %s", describe(v), reason)
-			}
+		if equalAny(v, forbidden) {
+			return fmt.Errorf("cannot be %s: %s", describe(v), reason)
 		}
 		return nil
 	})
@@ -163,16 +157,7 @@ func Forbid(reason string, values ...any) Check {
 var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
 // UUID accepts textual UUIDs in any letter case.
-var UUID Check = CheckFunc(func(v any) error {
-	s, err := asString(v)
-	if err != nil {
-		return err
-	}
-	if !uuidPattern.MatchString(s) {
-		return fmt.Errorf("must be a UUID, got %q", s)
-	}
-	return nil
-})
+var UUID = stringIs(uuidPattern.MatchString, "must be a UUID")
 
 // IPOption narrows IPv4OrCIDR.
 type IPOption func(*ipOptions)
@@ -200,11 +185,7 @@ func IPv4OrCIDR(opts ...IPOption) Check {
 	for _, opt := range opts {
 		opt(&o)
 	}
-	return CheckFunc(func(v any) error {
-		s, err := asString(v)
-		if err != nil {
-			return err
-		}
+	return stringCheck(func(s string) error {
 		addr, bits, ok := parseIPv4OrCIDR(s)
 		if !ok {
 			return fmt.Errorf("must be an IPv4 address or IPv4 CIDR block, got %q", s)
@@ -233,11 +214,7 @@ func parseIPv4OrCIDR(s string) (addr netip.Addr, bits int, ok bool) {
 // resource type must equal one of them ignoring case, e.g.
 // "Microsoft.Network/virtualNetworks/subnets".
 func ResourceID(types ...string) Check {
-	return CheckFunc(func(v any) error {
-		s, err := asString(v)
-		if err != nil {
-			return err
-		}
+	return stringCheck(func(s string) error {
 		id, err := arm.ParseResourceID(s)
 		if err != nil {
 			return fmt.Errorf("must be an Azure resource ID, got %q", s)
@@ -252,11 +229,7 @@ func ResourceID(types ...string) Check {
 // URL accepts absolute URLs with a host. When schemes are given, the scheme
 // must equal one of them ignoring case.
 func URL(schemes ...string) Check {
-	return CheckFunc(func(v any) error {
-		s, err := asString(v)
-		if err != nil {
-			return err
-		}
+	return stringCheck(func(s string) error {
 		u, err := url.Parse(s)
 		if err != nil || !u.IsAbs() || u.Host == "" {
 			return fmt.Errorf("must be an absolute URL, got %q", s)
@@ -284,11 +257,7 @@ func ISO8601Duration(minValue, maxValue string) Check {
 		return seconds
 	}
 	lo, hi := bound(minValue, math.Inf(-1)), bound(maxValue, math.Inf(1))
-	return CheckFunc(func(v any) error {
-		s, err := asString(v)
-		if err != nil {
-			return err
-		}
+	return stringCheck(func(s string) error {
 		seconds, ok := parseISO8601Duration(s)
 		switch {
 		case !ok:
@@ -333,40 +302,19 @@ func parseISO8601Duration(s string) (float64, bool) {
 }
 
 // RFC3339 accepts RFC 3339 timestamps, e.g. "2024-01-02T15:04:05Z".
-var RFC3339 Check = CheckFunc(func(v any) error {
-	s, err := asString(v)
-	if err != nil {
-		return err
-	}
-	if _, err := time.Parse(time.RFC3339, s); err != nil {
-		return fmt.Errorf("must be an RFC 3339 timestamp, got %q", s)
-	}
-	return nil
-})
+var RFC3339 = stringIs(func(s string) bool {
+	_, err := time.Parse(time.RFC3339, s)
+	return err == nil
+}, "must be an RFC 3339 timestamp")
 
 // Base64 accepts standard, padded base64.
-var Base64 Check = CheckFunc(func(v any) error {
-	s, err := asString(v)
-	if err != nil {
-		return err
-	}
-	if _, err := base64.StdEncoding.DecodeString(s); err != nil {
-		return fmt.Errorf("must be base64 encoded, got %q", s)
-	}
-	return nil
-})
+var Base64 = stringIs(func(s string) bool {
+	_, err := base64.StdEncoding.DecodeString(s)
+	return err == nil
+}, "must be base64 encoded")
 
 // JSONString accepts strings holding a JSON document.
-var JSONString Check = CheckFunc(func(v any) error {
-	s, err := asString(v)
-	if err != nil {
-		return err
-	}
-	if !json.Valid([]byte(s)) {
-		return fmt.Errorf("must be a JSON document, got %q", s)
-	}
-	return nil
-})
+var JSONString = stringIs(func(s string) bool { return json.Valid([]byte(s)) }, "must be a JSON document")
 
 // OneOfIgnoreCase accepts strings equal, ignoring case, to one of values. The
 // catalog test checks it accepts every value the bicep definition declares.
@@ -426,11 +374,7 @@ func (d delimitedOneOfIgnoreCase) acceptsLiteral(s string) bool {
 
 // MinItems accepts lists of at least n items.
 func MinItems(n int) Check {
-	return CheckFunc(func(v any) error {
-		list, err := asList(v)
-		if err != nil {
-			return err
-		}
+	return listCheck(func(list []any) error {
 		if len(list) < n {
 			return fmt.Errorf("must have at least %d items, got %d", n, len(list))
 		}
@@ -440,15 +384,22 @@ func MinItems(n int) Check {
 
 // MaxItems accepts lists of at most n items.
 func MaxItems(n int) Check {
+	return listCheck(func(list []any) error {
+		if len(list) > n {
+			return fmt.Errorf("must have at most %d items, got %d", n, len(list))
+		}
+		return nil
+	})
+}
+
+// listCheck accepts lists that also pass check.
+func listCheck(check func(list []any) error) Check {
 	return CheckFunc(func(v any) error {
 		list, err := asList(v)
 		if err != nil {
 			return err
 		}
-		if len(list) > n {
-			return fmt.Errorf("must have at most %d items, got %d", n, len(list))
-		}
-		return nil
+		return check(list)
 	})
 }
 
@@ -471,10 +422,18 @@ func MaxEntries(n int) Check {
 // strings compare ignoring case. Items that are not objects or whose tuple
 // holds Unknown are skipped.
 func UniqueBy(keys ...string) Check {
-	return uniqueBy(keys)
+	u := uniqueBy{keys: keys, paths: make([]path, len(keys))}
+	for i, key := range keys {
+		// NewRegistry rejects a malformed key through relativePaths.
+		u.paths[i], _ = parseFlatPath(key)
+	}
+	return u
 }
 
-type uniqueBy []string
+type uniqueBy struct {
+	keys  []string
+	paths []path
+}
 
 func (u uniqueBy) Check(v any) error {
 	list, err := asList(v)
@@ -488,7 +447,7 @@ func (u uniqueBy) Check(v any) error {
 			continue
 		}
 		if j, dup := seen[key]; dup {
-			return fmt.Errorf("must have unique %s: items %d and %d are equal", strings.Join(u, ", "), j, i)
+			return fmt.Errorf("must have unique %s: items %d and %d are equal", strings.Join(u.keys, ", "), j, i)
 		}
 		seen[key] = i
 	}
@@ -501,10 +460,9 @@ func (u uniqueBy) identity(item any) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	parts := make([]string, len(u))
-	for i, key := range u {
-		keyPath, err := parseFlatPath(key)
-		if err != nil {
+	parts := make([]string, len(u.paths))
+	for i, keyPath := range u.paths {
+		if keyPath == nil {
 			return "", false
 		}
 		v, _ := keyPath.lookup(obj)
@@ -524,7 +482,7 @@ func (u uniqueBy) identity(item any) (string, bool) {
 }
 
 // relativePaths lets the resolve gate resolve "<rule path>[].<key>".
-func (u uniqueBy) relativePaths() []string { return u }
+func (u uniqueBy) relativePaths() []string { return u.keys }
 
 // All accepts values passing every check, returning the first error.
 func All(checks ...Check) Check {
@@ -552,14 +510,6 @@ func Any(checks ...Check) Check {
 	})
 }
 
-func asList(v any) ([]any, error) {
-	list, ok := v.([]any)
-	if !ok {
-		return nil, fmt.Errorf("must be a list, got %s", describe(v))
-	}
-	return list, nil
-}
-
 func asString(v any) (string, error) {
 	s, ok := v.(string)
 	if !ok {
@@ -568,17 +518,10 @@ func asString(v any) (string, error) {
 	return s, nil
 }
 
-func describe(v any) string {
-	switch v := v.(type) {
-	case string:
-		return fmt.Sprintf("%q", v)
-	case float64, bool:
-		return fmt.Sprintf("%v", v)
-	case []any:
-		return "a list"
-	case map[string]any:
-		return "an object"
-	default:
-		return fmt.Sprintf("%T", v)
+func asList(v any) ([]any, error) {
+	list, ok := v.([]any)
+	if !ok {
+		return nil, fmt.Errorf("must be a list, got %s", describe(v))
 	}
+	return list, nil
 }

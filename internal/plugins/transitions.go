@@ -29,21 +29,8 @@ type ValueMatch func(ValueState) bool
 // Is matches a known value equal to one of values: strings ignoring case, Go
 // integers as JSON numbers, booleans exactly.
 func Is(values ...any) ValueMatch {
-	want := make([]any, len(values))
-	for i, v := range values {
-		want[i] = jsonValue(v)
-	}
-	return func(s ValueState) bool {
-		if !s.Set {
-			return false
-		}
-		for _, w := range want {
-			if equalValue(s.Raw, w) {
-				return true
-			}
-		}
-		return false
-	}
+	want := jsonValues(values)
+	return func(s ValueState) bool { return s.Set && equalAny(s.Raw, want) }
 }
 
 // IsNot matches a known value equal to none of values, compared as Is does.
@@ -82,49 +69,49 @@ var Removed ValueMatch = func(s ValueState) bool { return s.Removed }
 type ChangeMatch func(prior, planned ValueState) bool
 
 // Decreased matches a number that gets smaller.
-var Decreased ChangeMatch = func(prior, planned ValueState) bool {
-	a, b, ok := numbers(prior, planned)
-	return ok && b < a
-}
+var Decreased = numberChange(LessThan)
 
 // Increased matches a number that gets larger.
-var Increased ChangeMatch = func(prior, planned ValueState) bool {
-	a, b, ok := numbers(prior, planned)
-	return ok && b > a
-}
+var Increased = numberChange(GreaterThan)
 
 // Downgrade matches a string that moves earlier in order, ignoring case, e.g.
 // Downgrade("Basic", "Standard", "Premium"). Values not in order never match.
 func Downgrade(order ...string) ChangeMatch {
-	return func(prior, planned ValueState) bool {
-		from, to := rank(order, prior), rank(order, planned)
-		return from >= 0 && to >= 0 && to < from
-	}
+	return rankChange(order, LessThan)
 }
 
 // Upgrade matches a string that moves later in order, ignoring case.
 func Upgrade(order ...string) ChangeMatch {
+	return rankChange(order, GreaterThan)
+}
+
+// numberChange matches a number whose planned value compares to its prior
+// value with op.
+func numberChange(op Op) ChangeMatch {
 	return func(prior, planned ValueState) bool {
-		from, to := rank(order, prior), rank(order, planned)
-		return from >= 0 && to >= 0 && to > from
+		a, okA := prior.Raw.(float64)
+		b, okB := planned.Raw.(float64)
+		return okA && okB && op(b, a)
 	}
 }
 
-func numbers(prior, planned ValueState) (a, b float64, ok bool) {
-	a, okA := prior.Raw.(float64)
-	b, okB := planned.Raw.(float64)
-	return a, b, okA && okB
-}
-
-func rank(order []string, s ValueState) int {
-	if v, ok := s.Raw.(string); ok {
-		for i, o := range order {
-			if strings.EqualFold(v, o) {
-				return i
+// rankChange matches a string whose planned position in order compares to its
+// prior position with op. Values not in order never match.
+func rankChange(order []string, op Op) ChangeMatch {
+	rank := func(s ValueState) int {
+		if v, ok := s.Raw.(string); ok {
+			for i, o := range order {
+				if strings.EqualFold(v, o) {
+					return i
+				}
 			}
 		}
+		return -1
 	}
-	return -1
+	return func(prior, planned ValueState) bool {
+		from, to := rank(prior), rank(planned)
+		return from >= 0 && to >= 0 && op(float64(to), float64(from))
+	}
 }
 
 // Outcome is what a matching Transition does with a change. The zero value is
@@ -208,15 +195,15 @@ type transitionRule struct {
 
 // check applies the first transition matching the change of the property, or
 // allows the change when none matches. Nothing is checked when the property is
-// unchanged (strings ignoring case), or absent from both sides.
-func (r transitionRule) check(d Diff, out *DiffResult) {
+// unchanged (see Plugin.same), or absent from both sides.
+func (r transitionRule) check(p *Plugin, d Diff, out *DiffResult) {
 	planned := valueState(lookupValue(d.Planned, r.path))
 	prior := valueState(d.priorValue(r.path))
 	prior.Creating = d.Prior == nil
 	switch {
 	case planned.Unknown:
 	case planned.Set:
-		if prior.Set && equalValue(planned.Raw, prior.Raw) {
+		if prior.Set && p.same(r.raw, planned.Raw, prior.Raw) {
 			return
 		}
 	case prior.Set:

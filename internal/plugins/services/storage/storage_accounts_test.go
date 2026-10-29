@@ -173,24 +173,63 @@ func TestStorageAccountPlanDiffUpdate(t *testing.T) {
 	}
 }
 
+// TestStorageAccountForceNewNewlyConfigured checks that configuring a ForceNew
+// property the state lacks replaces the account only when the value differs
+// from the account's: the last read, else the API default.
+func TestStorageAccountForceNewNewlyConfigured(t *testing.T) {
+	p := accountPlugin(t)
+	prior := account("StorageV2", "Standard_LRS", map[string]any{})
+	encryption := func(infra bool) map[string]any {
+		return map[string]any{"encryption": map[string]any{"requireInfrastructureEncryption": infra}}
+	}
+	cases := []struct {
+		name                string
+		planned, remoteProp map[string]any
+		replace             bool
+	}{
+		{"hns as the default", map[string]any{"isHnsEnabled": false}, nil, false},
+		{"dns endpoint as the default", map[string]any{"dnsEndpointType": "Standard"}, nil, false},
+		{"dns endpoint as read", map[string]any{"dnsEndpointType": "AzureDnsZone"}, map[string]any{"dnsEndpointType": "AzureDnsZone"}, false},
+		{"dns endpoint other than the default", map[string]any{"dnsEndpointType": "AzureDnsZone"}, nil, true},
+		{"infrastructure encryption other than read", encryption(false), encryption(true), true},
+	}
+	for _, c := range cases {
+		var remote map[string]any
+		if c.remoteProp != nil {
+			remote = p.RemoteDocument(account("StorageV2", "Standard_LRS", c.remoteProp))
+		}
+		got := p.PlanDiff(plugins.Diff{Prior: prior, Planned: account("StorageV2", "Standard_LRS", c.planned), Remote: remote})
+		if (len(got.Replace) != 0) != c.replace {
+			t.Errorf("%s: Replace = %v, want replace=%v", c.name, got.Replace, c.replace)
+		}
+	}
+}
+
 func TestStorageAccountPreparePut(t *testing.T) {
 	p := accountPlugin(t)
-	remote := map[string]any{"properties": map[string]any{"encryption": map[string]any{
-		"keySource": "Microsoft.Storage", "requireInfrastructureEncryption": true,
-	}}}
-	body := map[string]any{"properties": map[string]any{"encryption": map[string]any{"keySource": "Microsoft.Keyvault"}}}
-	p.PreparePut(&plugins.Put{Body: body, Remote: remote})
-	want := map[string]any{"properties": map[string]any{"encryption": map[string]any{
-		"keySource": "Microsoft.Keyvault", "requireInfrastructureEncryption": true,
-	}}}
-	if !reflect.DeepEqual(body, want) {
-		t.Errorf("encryption update: body = %v, want %v", body, want)
+	encryption := func(e map[string]any) map[string]any {
+		return map[string]any{"properties": map[string]any{"encryption": e}}
 	}
-
-	body = map[string]any{"properties": map[string]any{"allowBlobPublicAccess": false}}
-	p.PreparePut(&plugins.Put{Body: body, Remote: remote})
-	if _, sent := body["properties"].(map[string]any)["encryption"]; sent {
-		t.Errorf("update without encryption: body = %v, want no encryption object", body)
+	remote := encryption(map[string]any{"keySource": "Microsoft.Storage", "requireInfrastructureEncryption": true})
+	cases := []struct {
+		name         string
+		body, remote map[string]any
+		want         map[string]any
+	}{
+		{"create is sent as configured", encryption(map[string]any{"keySource": "Microsoft.Storage"}), nil,
+			encryption(map[string]any{"keySource": "Microsoft.Storage"})},
+		{"update resends infrastructure encryption", encryption(map[string]any{"keySource": "Microsoft.Keyvault"}), remote,
+			encryption(map[string]any{"keySource": "Microsoft.Keyvault", "requireInfrastructureEncryption": true})},
+		{"configured infrastructure encryption wins", encryption(map[string]any{"requireInfrastructureEncryption": false}), remote,
+			encryption(map[string]any{"requireInfrastructureEncryption": false})},
+		{"update without encryption adds none", map[string]any{"properties": map[string]any{"allowBlobPublicAccess": false}}, remote,
+			map[string]any{"properties": map[string]any{"allowBlobPublicAccess": false}}},
+	}
+	for _, c := range cases {
+		p.PreparePut(&plugins.Put{Body: c.body, Remote: c.remote})
+		if !reflect.DeepEqual(c.body, c.want) {
+			t.Errorf("%s: body = %v, want %v", c.name, c.body, c.want)
+		}
 	}
 }
 

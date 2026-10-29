@@ -31,11 +31,11 @@ The adapter looks up the plugin with `catalog.Registry.Lookup(resourceType, apiV
 
 | `azapi_resource` stage | Rules | Input | Outcome |
 |---|---|---|---|
-| `ValidateConfig`, after bicep `schemaValidate`. Skipped when `schema_validation_enabled = false`. | `Validate`, `Deprecated` | Config document | Findings |
-| `ModifyPlan`, after `replace_triggers_*` | `ForceNew`, `Requirements`, `Transitions`, `Retired`, then `CustomizeDiff` | `Prior` = state document (nil on create), `Planned` = plan document, `Remote` = `RemotePaths` values from private state | Findings and replacements |
+| `ValidateConfig` during plan, after bicep `schemaValidate` (a schema error does not skip it). Terraform's validate walk runs before the provider is configured, so plugins don't run there, and `terraform validate` never runs them. Skipped when `schema_validation_enabled = false`. | `Validate`, `Deprecated` | Config document; `name` includes provider default naming | Findings |
+| `ModifyPlan`, after `replace_triggers_*` | `ForceNew`, `Requirements`, `Transitions`, `Retired`, then `CustomizeDiff` | `Prior` = state document (nil on create), `Planned` = plan document, `Remote` = `RemotePaths` and `ForceNew` values from private state | Findings and replacements |
 | `ModifyPlan` no-op check (`ignore_no_op_changes`) and `Read` | `Equivalent`, `ListKeys` | Configured body and GET response | The configured value is kept where it is equivalent to the remote value |
-| `CreateUpdate`, just before the PUT | `KeepRemote` (update only), `PutDefaults`, `Strip`, then `BeforePut` | `Put.Body` = final request body (after the `sensitive_body` merge, `ignore_body_changes` and `ignore_null_property`). `Put.Remote` = GET response on update when `KeepRemote` or `BeforePut` is set, nil otherwise. | The edited body is sent |
-| `Read` and `CreateUpdate`, after the GET | `RemotePaths` | GET response | The values are kept in private state for the next plan |
+| `CreateUpdate`, just before the PUT | `KeepRemote` (update only), `PutDefaults`, `Strip`, then `BeforePut` | `Put.Body` = final request body (after the `sensitive_body` merge, `ignore_body_changes` and `ignore_null_property`). `Put.Remote` = GET response on update when `KeepRemote`, `Strip` or `BeforePut` is set, nil otherwise. The GET runs after the resource's `locks` are taken and is shared with `ignore_body_changes`. | The edited body is sent |
+| `Read` and `CreateUpdate`, after the GET | `RemotePaths`, `ForceNew` | GET response | The values are kept in private state for the next plan |
 
 `Enforce` decides how outcomes are reported:
 
@@ -52,8 +52,9 @@ Findings at the paths `name` and `location` are attached to those attributes; al
 
 - **Validate and PlanDiff documents:** `body` as configured, plus `name`, plus `location`, `tags` and `identity` taken from the top-level attributes when `body` has none. `identity` has its ARM shape: `{"type": …, "userAssignedIdentities": {<id>: {}}}`. They never include `sensitive_body`.
 - **Prior:** the state body as of the last refresh. Configured paths carry the remote value; a property the configuration never set is absent.
-- **Remote:** the `RemotePaths` values of the last GET (refresh, create or update), so a plan with `-refresh=false` can see stale values. Nil on create and when the plugin declares no `RemotePaths`. The values are kept with the `RemotePaths` of the API version that made the GET, so in the plan that changes the version in `type`, a path only the new version's rules list is absent until the next refresh.
-- **Prior side:** `ForceNew`, `Transitions` and `Retired` read `Remote` when `Prior` lacks the property.
+- **Remote:** the `RemotePaths` and `ForceNew` values of the last GET (refresh, create or update), so a plan with `-refresh=false` can see stale values. Nil on create and when the plugin declares neither. The values are kept with the rules of the API version that made the GET, so in the plan that changes the version in `type`, a path only the new version's rules list is absent until the next refresh.
+- **Prior side:** `ForceNew`, `Transitions` and `Retired` read `Remote` when `Prior` lacks the property; `ForceNew` then reads `Defaults`.
+- **Same value:** `ForceNew` and `Transitions` treat a planned value as unchanged when it equals the prior side (strings ignoring case) or is equivalent to it per `Equivalent`.
 - **Fallback:** value conditions (`Equal`, `OneOf`, `HasPrefix`, `Compare`, `ComparePaths`, `EqualPaths`) read a property the plan omits from `Remote`, else `Prior`, else `Defaults`. On update an omitted property keeps its remote value, so a default is used only when nothing better is known. Presence conditions (`Present`, `Absent`, `Empty`) read the planned document only.
 - **Value shapes:** values use encoding/json shapes: `string`, `float64`, `bool`, `[]any`, `map[string]any`, `nil`.
   - `plugins.Unknown` marks a value that won't be known until apply. Test it with `plugins.IsUnknown`.
@@ -79,10 +80,10 @@ Findings at the paths `name` and `location` are attached to those attributes; al
 | `Versioned []VersionedRules` | Rules that hold for part of `Versions` only, each set with its own `VersionRange` inside the plugin's: a property added in a later API version (`From`), or a behavior that ended (`Until`). `Rules` keeps what holds in every version. A version gets `Rules` plus every set that contains it; sets only add rules. Lists, `Validate` checks and `Requirements` are appended, the plugin's first; `CustomizeDiff` and `BeforePut` run the plugin's first. A path may appear in `Deprecated`, `Defaults`, `Transitions`, `PutDefaults`, `Equivalent` or `ListKeys` of only one set that applies to a version; `NewRegistry` returns an error otherwise. Versions no set covers and `Rules` leaves empty get no plugin. For a different `Enforce` mode per range, declare separate plugins with non-overlapping `Versions`. |
 | `Validate map[string][]Check` | Every check runs on every known, non-null value at the path. A missing, null or `Unknown` value is skipped. Add only what bicep does not already declare. |
 | `Deprecated map[string]string` | A `Warning` finding with the message for every known, non-null value at the path. |
-| `Defaults map[string]any` | The value Azure assumes when the property is omitted, read by value conditions (see Fallback). |
-| `ForceNew []string` | Update only. Triggers when the plan sets the path to a value that differs from the prior side, or to `Unknown`. Removing the path from the config does not trigger it. |
+| `Defaults map[string]any` | The value Azure assumes when the property is omitted, read by value conditions (see Fallback) and by `ForceNew` when neither `Prior` nor `Remote` has the property. |
+| `ForceNew []string` | Update only. Triggers when the plan sets the path to a value that is not the same as the prior side (see Same value), or to `Unknown`. Removing the path from the config does not trigger it. Its remote values are kept like `RemotePaths`. |
 | `Requirements []Requirement` | "When `When` holds, `Then` must hold", checked against `Planned`; a violation is a finding at `Path`. An empty `When` always holds. A condition is not known when a value it reads is `Unknown`, or absent with no fallback; the requirement is then skipped. `On` restricts it to `Create` or `Update`, `Severity: Warning` makes it a warning, and `ForEach(arrayPath, r)` checks `r` per element. `Message` may use `{<path>}` placeholders, e.g. `{kind}` or `{.tenantId}`. Shorthands: `RequiredWhen`, `ConflictsWith`, `ExactlyOneOf`, `AtLeastOneOf`. |
-| `Transitions map[string][]Transition` | Create and update. Maps the path of a property to an ordered list of rules for how it may change. The first rule whose `From` (prior), `To` (planned) and `Change` (both) match decides: `Allow`, `Reject` (finding), `Warn` (warning finding) or `Replace`; `Outcome` has no default, and every outcome but `Allow` needs a `Message`. No match allows the change. Unchanged values (strings ignoring case) are never checked. A removal (planned absent, prior set) reaches only rules whose `To` is set, so it takes `To: Removed`. `Message` may use `{from}` and `{to}`. |
+| `Transitions map[string][]Transition` | Create and update. Maps the path of a property to an ordered list of rules for how it may change. The first rule whose `From` (prior), `To` (planned) and `Change` (both) match decides: `Allow`, `Reject` (finding), `Warn` (warning finding) or `Replace`; `Outcome` has no default, and every outcome but `Allow` needs a `Message`. No match allows the change. Unchanged values (see Same value) are never checked. A removal (planned absent, prior set) reaches only rules whose `To` is set, so it takes `To: Removed`. `Message` may use `{from}` and `{to}`. |
 | `Retired []Retirement` | From `Since` (YYYY-MM-DD, empty = already): a planned value in `Values` is an error when the plan introduces it and a warning when the prior side already has it. |
 | `CustomizeDiff func(Diff) DiffResult` | Plan-time logic the declarative rules cannot express (see `checkAccountSkuChange`). Return `Findings` for plans the API will reject, and `Replace` for changes it cannot apply in place. |
 | `RemotePaths []string` | Remote values kept from the last GET for `Diff.Remote`. Use it when a rule must see a value the configuration may not set, e.g. a property set outside Terraform. |
@@ -90,7 +91,7 @@ Findings at the paths `name` and `location` are attached to those attributes; al
 | `KeepRemote []string` | Update only. Copied from the remote resource when the request has the parent object but omits the property, e.g. a sibling the API drops when the parent object is replaced. |
 | `Strip []StripRule` | Deleted from the request when `When` holds for it. |
 | `BeforePut func(*Put)` | Edits `Put.Body` in place after the declarative request rules. Use it only for request shapes the API requires that they cannot express; the change does not appear in the plan. |
-| `Equivalent map[string]Equivalence` | The remote value at the path counts as the configured value when the equivalence holds, and the configured value is kept. Items of a list matched by `ListKeys` also match when their key values are equivalent. |
+| `Equivalent map[string]Equivalence` | The remote value at the path counts as the configured value when the equivalence holds, and the configured value is kept. Items of a list matched by `ListKeys` also match when their key values are equivalent. An array and its elements share one path (`a.list` and `a.list[]` both address `a.list`), so only one of them may be a key; `NewRegistry` returns an error otherwise. For an array of strings compared as a set, key the array: `"properties.items": SetIgnoreCase`. |
 | `ListKeys map[string]string` | Comma-separated keys that identify the elements of an array of objects; the default `list_unique_id_property`. The resource's own `list_unique_id_property` entries win. |
 
 **Built-in checks:**
@@ -106,7 +107,7 @@ For anything else, use `CheckFunc(func(v any) error)`. A check's error message m
 
 **Transition matchers and constructors:** `Is(values...)`, `IsNot(values...)`, `IsTrue`, `IsFalse`, `IsSet`, `Unset`, `Creating`, `IsUnknownValue`, `Removed`; `Change` matchers `Decreased`, `Increased`, `Downgrade(order...)`, `Upgrade(order...)`; constructors `Immutable(message)`, `OneWay(from, to, outcome, message)`, `NoDecrease(outcome, message)`, `NoDowngrade(order, outcome, message)`.
 
-**Equivalences:** `IgnoreCase` (also for resource IDs), `CSVSetIgnoreCase(sep)`, `IPv4HostAsCIDR32`, `Location`, `JSONText`, `RFC3339Equal`.
+**Equivalences:** `IgnoreCase` (also for resource IDs), `CSVSetIgnoreCase(sep)`, `SetIgnoreCase` (string lists in any order and case), `IPv4HostAsCIDR32`, `Location`, `JSONText`, `RFC3339Equal`.
 
 ## Resolve gate
 
@@ -135,10 +136,10 @@ When the gate fails, fix the rule; move a rule that only some versions support i
    - `PlanDiff`: create (`Prior` nil), unchanged, changed, `Unknown`, and `Remote` for rules that read it.
    - `PreparePut`: create (`Remote` nil) and update.
    - `Equivalent` and `ListKeys`: `utils.UpdateObject` of the configured and remote bodies returns the configured body.
-7. **Add an acceptance test.** Add `TestAccGenericResource_resourcePlugins<Type>` to `internal/services/azapi_resource_plugins_test.go`, with these steps:
+7. **Add an acceptance test.** Add `TestAccGenericResource_resourcePlugins<Type>`, named after the `<Type>()` function, to `internal/services/azapi_resource_plugins_test.go`, with these steps:
    - Plan-only with the flag off: the plan succeeds.
-   - Plan-only with the flag on: the expected errors appear.
-   - Real applies for request shaping and update behavior.
+   - Plan-only with the flag on: an enforced plugin reports the expected errors; an advisory plugin's plan succeeds, because its findings are warnings.
+   - Real applies for request shaping and update behavior. Configure values Azure writes back differently, so the test framework's empty-plan check after each apply covers the drift rules.
 
    This test creates billable Azure resources, so only a human with credentials runs it.
 8. **Update the docs.** In `docs/guides/feature_resource_plugins.md` under "Covered resource types", add `### <ARM type> (API versions <From> and later, enforced|advisory)` with the subsections Validation, Plan-time checks, Request adjustments and Drift. Add a `CHANGELOG.md` entry under `ENHANCEMENTS`.
@@ -153,4 +154,4 @@ When the gate fails, fix the rule; move a rule that only some versions support i
 - redact individual fields,
 - make the plan name the field that forces replacement (Terraform shows `body`; the adapter adds a warning naming the path).
 
-`Remote` holds only the `RemotePaths` values, as of the last GET. Lifecycle behavior around the requests (soft-delete recovery and purge, readiness waits, implicit locks, request sequencing, reading the parent resource) is not supported.
+`Remote` holds only the `RemotePaths` and `ForceNew` values, as of the last GET. Lifecycle behavior around the requests (soft-delete recovery and purge, readiness waits, implicit locks, request sequencing, reading the parent resource) is not supported.

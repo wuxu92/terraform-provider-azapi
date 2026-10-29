@@ -537,10 +537,12 @@ func (r *AzapiResource) ValidateConfig(ctx context.Context, request resource.Val
 	if config.SchemaValidationEnabled.IsNull() || config.SchemaValidationEnabled.ValueBool() {
 		if err := schemaValidate(config); err != nil {
 			response.Diagnostics.AddError("Invalid configuration", err.Error())
-			return
 		}
 		if p := r.resourcePlugin(resourceType); p != nil {
-			if doc, ok := pluginDocument(config, config.Body); ok {
+			// Validate the name the resource will get, including default naming.
+			model := *config
+			model.Name, _ = r.nameWithDefaultNaming(config.Name)
+			if doc, ok := pluginDocument(&model, config.Body); ok {
 				addPluginFindings(&response.Diagnostics, p, p.Validate(doc))
 			}
 		}
@@ -955,32 +957,43 @@ func (r *AzapiResource) CreateUpdate(ctx context.Context, requestConfig tfsdk.Co
 		}
 	}
 
+	// Lock before reading the existing resource so that the read and the
+	// following create/update see no concurrent change.
+	lockIds := common.AsStringList(plan.Locks)
+	slices.Sort(lockIds)
+	for _, lockId := range lockIds {
+		locks.ByID(lockId)
+		defer locks.UnlockByID(lockId)
+	}
+
+	plugin := r.resourcePlugin(plan.Type.ValueString())
+	ignoreBodyChanges := common.AsStringList(config.IgnoreBodyChanges)
 	var existing interface{}
-	if !isNewResource {
-		ignoreBodyChanges := common.AsStringList(config.IgnoreBodyChanges)
-		if len(ignoreBodyChanges) != 0 {
-			requestOptions := clients.RequestOptions{
-				Headers:         common.AsMapOfString(plan.ReadHeaders),
-				QueryParameters: clients.NewQueryParameters(common.AsMapOfLists(plan.ReadQueryParameters)),
-			}
-			existing, err = client.Get(ctx, id.AzureResourceId, id.ApiVersion, requestOptions)
-			if err != nil {
-				diagnostics.AddError("Failed to retrieve resource", fmt.Errorf("reading %s: %+v", id, err).Error())
+	if !isNewResource && (len(ignoreBodyChanges) != 0 || (plugin != nil && plugin.PutNeedsRemote())) {
+		requestOptions := clients.RequestOptions{
+			Headers:         common.AsMapOfString(plan.ReadHeaders),
+			QueryParameters: clients.NewQueryParameters(common.AsMapOfLists(plan.ReadQueryParameters)),
+		}
+		existing, err = client.Get(ctx, id.AzureResourceId, id.ApiVersion, requestOptions)
+		if err != nil {
+			diagnostics.AddError("Failed to retrieve resource", fmt.Errorf("reading %s: %+v", id, err).Error())
+			return
+		}
+	}
+
+	if !isNewResource && len(ignoreBodyChanges) != 0 {
+		body, err = overrideBodyWithPaths(body, existing, ignoreBodyChanges)
+		if err != nil {
+			diagnostics.AddError("Invalid configuration", fmt.Sprintf(`The argument "ignore_body_changes" is invalid: %s`, err))
+			return
+		}
+		if id.ResourceDef != nil {
+			writableBody := (*id.ResourceDef).GetWriteOnly(utils.NormalizeObject(body))
+			var ok bool
+			body, ok = writableBody.(map[string]interface{})
+			if !ok {
+				diagnostics.AddError("Invalid body", fmt.Sprintf("expected writable body to be an object, got %T", writableBody))
 				return
-			}
-			body, err = overrideBodyWithPaths(body, existing, ignoreBodyChanges)
-			if err != nil {
-				diagnostics.AddError("Invalid configuration", fmt.Sprintf(`The argument "ignore_body_changes" is invalid: %s`, err))
-				return
-			}
-			if id.ResourceDef != nil {
-				writableBody := (*id.ResourceDef).GetWriteOnly(utils.NormalizeObject(body))
-				var ok bool
-				body, ok = writableBody.(map[string]interface{})
-				if !ok {
-					diagnostics.AddError("Invalid body", fmt.Sprintf("expected writable body to be an object, got %T", writableBody))
-					return
-				}
 			}
 		}
 	}
@@ -993,33 +1006,15 @@ func (r *AzapiResource) CreateUpdate(ctx context.Context, requestConfig tfsdk.Co
 		}
 	}
 
-	plugin := r.resourcePlugin(plan.Type.ValueString())
 	if plugin != nil {
 		put := plugins.Put{Body: body}
 		if !isNewResource && plugin.PutNeedsRemote() {
-			if existing == nil {
-				requestOptions := clients.RequestOptions{
-					Headers:         common.AsMapOfString(plan.ReadHeaders),
-					QueryParameters: clients.NewQueryParameters(common.AsMapOfLists(plan.ReadQueryParameters)),
-				}
-				if existing, err = client.Get(ctx, id.AzureResourceId, id.ApiVersion, requestOptions); err != nil {
-					diagnostics.AddError("Failed to retrieve resource", fmt.Errorf("reading %s: %+v", id, err).Error())
-					return
-				}
-			}
 			put.Remote, _ = existing.(map[string]interface{})
 		}
 		plugin.PreparePut(&put)
 	}
 
 	// create/update the resource
-	lockIds := common.AsStringList(plan.Locks)
-	slices.Sort(lockIds)
-	for _, lockId := range lockIds {
-		locks.ByID(lockId)
-		defer locks.UnlockByID(lockId)
-	}
-
 	requestOptions := clients.RequestOptions{
 		Headers:         common.AsMapOfString(plan.CreateHeaders),
 		QueryParameters: clients.NewQueryParameters(common.AsMapOfLists(plan.CreateQueryParameters)),

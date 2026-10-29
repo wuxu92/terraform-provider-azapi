@@ -18,6 +18,7 @@ import (
 //     when the tenant, application, principal or scope of an existing
 //     assignment differs
 //     (https://learn.microsoft.com/azure/role-based-access-control/troubleshooting).
+//     It is a GUID, so values that differ only in case are the same principal.
 //   - conditionVersion accepts only "2.0" (bicep description) and needs a
 //     condition (AzureRM: "`condition_version` should not be set without
 //     `condition`").
@@ -27,7 +28,8 @@ import (
 //   - Reading an assignment whose delegated managed identity lives in another
 //     tenant returns 404 unless the request names that tenant, which is why the
 //     typed resource drops delegatedManagedIdentityResourceId. Here it is a
-//     warning that points to read_query_parameters.
+//     warning that points to read_query_parameters; the tenant of the identity
+//     is not in the body, so the warning appears whenever the property is set.
 //   - Removing description, condition or conditionVersion from the
 //     configuration must send null to clear it; the typed resource sends null
 //     for each one that is not configured.
@@ -53,6 +55,10 @@ func RoleAssignments() plugins.Plugin {
 				"properties.conditionVersion": {plugins.OneOfIgnoreCase("2.0")},
 			},
 			ForceNew: []string{"properties.principalId"},
+			// Principal IDs are GUIDs, which Azure may return in another case.
+			Equivalent: map[string]plugins.Equivalence{
+				"properties.principalId": plugins.IgnoreCase,
+			},
 			Requirements: []plugins.Requirement{
 				{
 					Path:    "properties.conditionVersion",

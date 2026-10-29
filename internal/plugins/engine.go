@@ -2,7 +2,6 @@ package plugins
 
 import (
 	"errors"
-	"reflect"
 	"time"
 )
 
@@ -65,8 +64,9 @@ func deprecation(message string) Check {
 // Diff holds the documents a plan-time decision compares. Prior is nil when the
 // resource is being created. Otherwise it is the state body azapi_resource
 // last refreshed: configured paths only, so a property the configuration never
-// set is absent from Prior. Remote holds the RemotePaths values as of the last
-// refresh; it is nil on create and when the plugin declares no RemotePaths.
+// set is absent from Prior. Remote holds the RemotePaths and ForceNew values as
+// of the last refresh; it is nil on create and when the plugin declares
+// neither.
 type Diff struct {
 	Prior   map[string]any
 	Planned map[string]any
@@ -94,12 +94,19 @@ type DiffResult struct {
 	Findings []Finding
 }
 
+// add appends the outcomes of more to r.
+func (r *DiffResult) add(more DiffResult) {
+	r.Replace = append(r.Replace, more.Replace...)
+	r.Findings = append(r.Findings, more.Findings...)
+}
+
 // PlanDiff applies ForceNew, Requirements, Transitions (ordered by path),
 // Retired and CustomizeDiff, in that order. The prior side of ForceNew,
-// Transitions and Retired reads Remote when Prior lacks the property. A
-// ForceNew path triggers when the planned document sets it to a value that
-// differs from the prior side or is unknown; removing it from the
-// configuration leaves the remote value alone and does not.
+// Transitions and Retired reads Remote when Prior lacks the property; ForceNew
+// then reads Rules.Defaults. A ForceNew path triggers when the planned
+// document sets it to a value that is not the same as the prior side (see
+// same) or is unknown; removing it from the configuration leaves the remote
+// value alone and does not.
 func (p *Plugin) PlanDiff(d Diff) DiffResult {
 	var out DiffResult
 	if d.Prior != nil {
@@ -108,37 +115,47 @@ func (p *Plugin) PlanDiff(d Diff) DiffResult {
 			if !set {
 				continue
 			}
-			if prior := d.priorValue(fp); prior != nil && !IsUnknown(planned) && reflect.DeepEqual(prior, planned) {
+			raw := p.Rules.ForceNew[i]
+			prior := d.priorValue(fp)
+			if prior == nil {
+				prior = jsonValue(p.Rules.Defaults[raw])
+			}
+			if prior != nil && !IsUnknown(planned) && p.same(raw, planned, prior) {
 				continue
 			}
 			out.Replace = append(out.Replace, Finding{
-				Path:    p.Rules.ForceNew[i],
+				Path:    raw,
 				Message: "cannot be changed in place, so the resource must be replaced",
 			})
 		}
 	}
 	out.Findings = append(out.Findings, checkRequirements(d, p.Rules.Requirements, p.fallback(d.Remote, d.Prior))...)
 	for _, t := range p.transitions {
-		t.check(d, &out)
+		t.check(p, d, &out)
 	}
 	today := time.Now().UTC().Format(time.DateOnly)
 	for _, r := range p.retired {
 		r.check(d, today, &out)
 	}
 	if p.Rules.CustomizeDiff != nil {
-		custom := p.Rules.CustomizeDiff(d)
-		out.Replace = append(out.Replace, custom.Replace...)
-		out.Findings = append(out.Findings, custom.Findings...)
+		out.add(p.Rules.CustomizeDiff(d))
 	}
 	return out
 }
 
+// same reports whether a planned and a prior value at a flat ARM path are the
+// same value: equal (strings ignoring case), or equivalent per
+// Rules.Equivalent.
+func (p *Plugin) same(at string, planned, prior any) bool {
+	return equalValue(planned, prior) || p.Equivalent(at, planned, prior)
+}
+
 // fallback returns the value a condition reads for a property the document
 // omits: the remote value, else the prior value, else Rules.Defaults.
-func (p *Plugin) fallback(remote, prior map[string]any) func(raw string) any {
-	return func(raw string) any {
+func (p *Plugin) fallback(remote, prior map[string]any) func(at path, raw string) any {
+	return func(at path, raw string) any {
 		for _, doc := range []map[string]any{remote, prior} {
-			if v, _ := Value(doc, raw); v != nil && !IsUnknown(v) {
+			if v := lookupValue(doc, at); v != nil && !IsUnknown(v) {
 				return v
 			}
 		}
@@ -157,30 +174,30 @@ type Put struct {
 
 // PutNeedsRemote reports whether PreparePut reads Put.Remote on update.
 func (p *Plugin) PutNeedsRemote() bool {
-	return len(p.Rules.KeepRemote) != 0 || p.Rules.BeforePut != nil
+	return len(p.keepRemote) != 0 || len(p.strip) != 0 || p.Rules.BeforePut != nil
 }
 
 // PreparePut shapes the request body: on update KeepRemote, then PutDefaults,
 // Strip and BeforePut.
 func (p *Plugin) PreparePut(put *Put) {
 	if put.Remote != nil {
-		for _, raw := range p.Rules.KeepRemote {
-			obj, key, ok := parent(put.Body, raw, false)
+		for _, kp := range p.keepRemote {
+			obj, key, ok := kp.parent(put.Body, false)
 			if !ok || obj[key] != nil {
 				continue
 			}
-			if v, _ := Value(put.Remote, raw); v != nil {
+			if v := lookupValue(put.Remote, kp); v != nil {
 				obj[key] = v
 			}
 		}
 	}
-	for _, raw := range sortedKeys(p.Rules.PutDefaults) {
-		SetIfAbsent(put.Body, raw, p.Rules.PutDefaults[raw])
+	for _, d := range p.putDefaults {
+		d.path.setIfAbsent(put.Body, d.value)
 	}
 	s := scope{doc: put.Body, fallback: p.fallback(put.Remote, nil)}
-	for _, strip := range p.Rules.Strip {
+	for _, strip := range p.strip {
 		if holds, known := strip.When.holds(s); known && holds {
-			Delete(put.Body, strip.Path)
+			strip.path.delete(put.Body)
 		}
 	}
 	if p.Rules.BeforePut != nil {
@@ -194,18 +211,18 @@ type StripRule struct {
 	When Condition
 }
 
-// RemoteDocument returns the RemotePaths values of remote, the resource as GET
-// returns it, for azapi_resource to keep until the next plan. It returns nil
-// when the plugin declares no RemotePaths.
+// RemoteDocument returns the RemotePaths and ForceNew values of remote, the
+// resource as GET returns it, for azapi_resource to keep until the next plan.
+// It returns nil when the plugin declares neither.
 func (p *Plugin) RemoteDocument(remote any) map[string]any {
-	if len(p.Rules.RemotePaths) == 0 {
+	if len(p.remote) == 0 {
 		return nil
 	}
 	body, _ := remote.(map[string]any)
 	out := map[string]any{}
-	for _, raw := range p.Rules.RemotePaths {
-		if v, _ := Value(body, raw); v != nil {
-			Set(out, raw, v)
+	for _, rp := range p.remote {
+		if v := lookupValue(body, rp); v != nil {
+			rp.set(out, v)
 		}
 	}
 	return out

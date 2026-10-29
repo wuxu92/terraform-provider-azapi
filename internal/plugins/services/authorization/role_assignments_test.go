@@ -2,10 +2,12 @@ package authorization_test
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/Azure/terraform-provider-azapi/internal/plugins"
 	"github.com/Azure/terraform-provider-azapi/internal/plugins/services/authorization"
+	"github.com/Azure/terraform-provider-azapi/utils"
 )
 
 const (
@@ -97,6 +99,7 @@ func TestRoleAssignmentPrincipalChangeReplaces(t *testing.T) {
 		{"create", nil, with(principalID, readerRole), false},
 		{"unchanged", with(principalID, readerRole), with(principalID, readerRole), false},
 		{"principal changed", with(principalID, readerRole), with("4c9c2e1a-6b1e-4f5d-9a4b-3d2f1e0c9b8a", readerRole), true},
+		{"principal re-cased", with(principalID, readerRole), with(strings.ToUpper(principalID), readerRole), false},
 		{"principal unknown", with(principalID, readerRole), with(plugins.Unknown, readerRole), true},
 		{"role changed in place", with(principalID, readerRole), with(principalID, otherRole), false},
 	}
@@ -106,6 +109,17 @@ func TestRoleAssignmentPrincipalChangeReplaces(t *testing.T) {
 		if replaced != c.replace || len(got.Findings) != 0 || len(got.Replace) > 1 {
 			t.Errorf("%s: PlanDiff = %+v, want replace=%v and no findings", c.name, got, c.replace)
 		}
+	}
+}
+
+// TestRoleAssignmentDrift checks that a principal ID Azure returns in another
+// case reads back as the configured one, so it neither drifts nor replaces.
+func TestRoleAssignmentDrift(t *testing.T) {
+	p := roleAssignmentPlugin(t)
+	config := assignment(map[string]any{"principalId": strings.ToUpper(principalID)})
+	remote := assignment(map[string]any{"principalId": principalID})
+	if got := utils.UpdateObject(config, remote, utils.UpdateJsonOption{Equivalent: p.Equivalent}); !reflect.DeepEqual(got, config) {
+		t.Errorf("UpdateObject = %v, want the configuration %v", got, config)
 	}
 }
 
