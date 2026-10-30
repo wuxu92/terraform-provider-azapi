@@ -26,9 +26,9 @@ type Plugin struct {
 	// Versions selects the API versions the plugin covers. Rules hold for all
 	// of them.
 	Versions VersionRange
-	// Enforce reports error findings as errors and plans replacement. When
-	// false, both surface as warnings only, so rules can ship before acceptance
-	// evidence exists for the type. Warning findings, request shaping and
+	// Enforce reports Error findings as errors. When false they surface as
+	// warnings, so validation rules can ship before acceptance evidence
+	// exists for the type. Warning findings, replacement, request shaping and
 	// drift equivalence apply in both modes.
 	Enforce bool
 	Rules   Rules

@@ -183,21 +183,15 @@ func addPluginFindings(diags *diag.Diagnostics, p *plugins.Plugin, findings []pl
 	}
 }
 
-// addPluginReplacements plans replacement when the plugin is enforced and
-// names the deciding paths either way: body is one attribute, so Terraform
-// alone would only show that body forces replacement.
+// addPluginReplacements plans replacement and names the deciding paths: body
+// is one attribute, so Terraform alone would only show that body forces
+// replacement.
 func addPluginReplacements(diags *diag.Diagnostics, requiresReplace *path.Paths, p *plugins.Plugin, replace []plugins.Finding) {
 	if len(replace) == 0 {
 		return
 	}
-	detail := pluginDetail(p, replace)
-	if p.Enforce {
-		requiresReplace.Append(path.Root("body"))
-		diags.AddAttributeWarning(path.Root("body"), "Resource replacement planned", detail)
-		return
-	}
-	diags.AddAttributeWarning(path.Root("body"), "Resource replacement required",
-		detail+" The plugin is advisory for this type, so replacement is not planned and Azure may reject the update.")
+	requiresReplace.Append(path.Root("body"))
+	diags.AddAttributeWarning(path.Root("body"), "Resource replacement planned", pluginDetail(p, replace))
 }
 
 func pluginDetail(p *plugins.Plugin, findings []plugins.Finding) string {

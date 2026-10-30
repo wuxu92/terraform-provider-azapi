@@ -8,6 +8,7 @@ import (
 	"github.com/Azure/terraform-provider-azapi/internal/acceptance"
 	"github.com/Azure/terraform-provider-azapi/internal/acceptance/check"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 )
 
 func TestAccGenericResource_resourcePluginsVaults(t *testing.T) {
@@ -206,16 +207,17 @@ func TestAccGenericResource_resourcePluginsStorageAccounts(t *testing.T) {
 	data := acceptance.BuildTestData(t, "azapi_resource", "test")
 	r := GenericResource{}
 
-	// Bicep accepts a private IP rule and largeFileSharesState = Disabled; the
-	// plugin flags both.
+	// Bicep accepts a private IP rule; the plugin flags it.
 	const invalid = `
-      largeFileSharesState = "Disabled"
       networkAcls = {
         defaultAction = "Allow"
         ipRules       = [{ value = "10.0.0.1", action = "Allow" }]
       }
 `
+	// The plugin does not send largeFileSharesState = Disabled, which the API
+	// rejects on create.
 	const infrastructureEncryption = `
+      largeFileSharesState = "Disabled"
       encryption = {
         keySource                       = "Microsoft.Storage"
         requireInfrastructureEncryption = true
@@ -232,6 +234,19 @@ func TestAccGenericResource_resourcePluginsStorageAccounts(t *testing.T) {
       minimumTlsVersion = "TLS1_2"
       encryption = {
         keySource = "Microsoft.Storage"
+        services = {
+          blob = { enabled = true, keyType = "Account" }
+          file = { enabled = true, keyType = "Account" }
+        }
+      }
+`
+	// The account still has requireInfrastructureEncryption = true, which
+	// cannot change in place, so the plugin plans a replacement.
+	const withoutInfrastructureEncryption = `
+      minimumTlsVersion = "TLS1_2"
+      encryption = {
+        keySource                       = "Microsoft.Storage"
+        requireInfrastructureEncryption = false
         services = {
           blob = { enabled = true, keyType = "Account" }
           file = { enabled = true, keyType = "Account" }
@@ -258,6 +273,17 @@ func TestAccGenericResource_resourcePluginsStorageAccounts(t *testing.T) {
 		},
 		{
 			Config: r.resourcePluginsStorageAccounts(data, true, encryptionWithoutInfrastructure),
+			Check: resource.ComposeTestCheckFunc(
+				check.That(data.ResourceName).ExistsInAzure(r),
+			),
+		},
+		{
+			Config: r.resourcePluginsStorageAccounts(data, true, withoutInfrastructureEncryption),
+			ConfigPlanChecks: resource.ConfigPlanChecks{
+				PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(data.ResourceName, plancheck.ResourceActionReplace),
+				},
+			},
 			Check: resource.ComposeTestCheckFunc(
 				check.That(data.ResourceName).ExistsInAzure(r),
 			),

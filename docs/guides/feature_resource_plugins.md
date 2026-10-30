@@ -29,7 +29,7 @@ provider "azapi" {
 
 Setting `schema_validation_enabled = false` on a resource also turns off its plugin validation: the rules listed under Validation below. Plan-time checks, replacement, request adjustments and drift rules still apply. Terraform checks the embedded schema before it configures the provider, so a configuration with schema errors reports those first, and plugin findings appear once they are fixed. `terraform validate` never runs plugins.
 
-Plugin findings are reported as errors and replacement is planned when a plugin is enforced for the resource type. An advisory plugin reports the same findings as warnings and does not plan replacement. Some findings are warnings in either mode. Because `body` is a single attribute, Terraform shows `body` as the attribute that forces replacement; the provider adds a warning naming the property that caused it.
+Plugin findings are reported as errors when a plugin is enforced for the resource type. An advisory plugin reports the same findings as warnings. Some findings are warnings in either mode. Replacement is planned in both modes when a plugin finds a change the API cannot apply in place: `terraform plan` shows the resource as replaced, and `terraform apply` deletes it and creates it again. Because `body` is a single attribute, Terraform shows `body` as the attribute that forces replacement; the provider adds a warning naming the property that caused it. To keep a resource from being deleted, set `lifecycle { prevent_destroy = true }`.
 
 Plan-time checks and replacement decisions also see values from the last read of the resource for the properties a plugin needs, such as a Key Vault retention period set outside Terraform. So adding a property to the configuration with the value the resource already has, or the value Azure uses when it is omitted, does not plan a replacement. With `terraform plan -refresh=false`, those values can be stale. A value that differs from the current one only in letter case, or that is equivalent to it as described under Drift, does not count as a change.
 
@@ -51,7 +51,7 @@ Plan-time checks:
 - `properties.conditionVersion` requires `properties.condition`.
 - Warning, whenever `properties.delegatedManagedIdentityResourceId` is set: if it names an identity in another tenant, Azure returns 404 when reading the role assignment unless the request names that tenant, and Terraform drops the role assignment from state. Set `read_query_parameters = { tenantId = ["<identity tenant ID>"] }` in that case. The plugin cannot tell which tenant the identity is in, so the warning also appears for an identity in the same tenant.
 
-Replacement (warning only while advisory):
+Replacement:
 
 - Changes to `properties.principalId`, other than in letter case.
 
@@ -100,7 +100,6 @@ Validation:
 - `properties.networkAcls.virtualNetworkRules[*].id`: a subnet resource ID. `properties.networkAcls.resourceAccessRules[*].resourceId`: a resource ID; `.tenantId`: a UUID.
 - `properties.encryption.identity.userAssignedIdentity`: a user-assigned identity resource ID. `properties.encryption.keyvaultproperties.keyvaulturi`: an `https` URL.
 - `properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainGuid`: a UUID.
-- `properties.largeFileSharesState`: `Disabled` is rejected on create and update, and large file shares cannot be disabled once enabled. Omit the property to leave them disabled.
 
 Plan-time checks:
 
@@ -119,16 +118,18 @@ Plan-time checks:
 - `properties.minimumTlsVersion` `TLS1_0` and `TLS1_1` are rejected for new configurations, with a warning when an existing account keeps them.
 - Warning: removing `properties.sasPolicy` from the configuration does not remove the SAS policy from the account.
 
-Replacement (warning only while advisory):
+Replacement:
 
 - Changes to `extendedLocation.name`, `properties.isHnsEnabled`, `properties.isNfsV3Enabled`, `properties.dnsEndpointType`, `properties.encryption.requireInfrastructureEncryption`, and the queue and table `keyType`. Adding one of these properties to the configuration replaces the account only when the value differs from the account's. When Azure does not report the property, the account's value is taken to be `Standard` for `dnsEndpointType`, `Service` for the `keyType`s, and `false` for `isHnsEnabled`, `isNfsV3Enabled` and `requireInfrastructureEncryption`.
 - A `kind` change other than `Storage` or `BlobStorage` to `StorageV2`.
 - A `sku.name` tier change (`Standard` / `Premium`), or a replication change across the zonal boundary other than to its migration pair (`LRS`/`ZRS`, `GRS`/`GZRS`, `RAGRS`/`RAGZRS`).
 - Any change of a `Locked` immutability policy state.
+- `properties.largeFileSharesState` changing from `Enabled` to `Disabled`: large file shares cannot be disabled once enabled.
 
 Request adjustments:
 
 - An update that sends `properties.encryption` without `requireInfrastructureEncryption` resends the account's current value, which the API requires.
+- `properties.largeFileSharesState = Disabled` is not sent, because the API rejects the value. A new account then has large file shares disabled, and an existing account keeps its current setting; disabling them on an account that has them enabled replaces it (see Replacement).
 
 Drift:
 

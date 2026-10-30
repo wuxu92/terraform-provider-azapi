@@ -43,7 +43,7 @@ The adapter looks up the plugin with `catalog.Registry.Lookup(resourceType, apiV
 |---|---|---|
 | `Error` findings (the default severity) | Attribute error ("Invalid configuration") | Attribute warning; the plan continues |
 | `Warning` findings | Attribute warning ("Configuration warning") | Attribute warning ("Configuration warning") |
-| Replacements | `RequiresReplace(body)`, plus a warning naming the paths | Warning only; no replacement is planned |
+| Replacements | `RequiresReplace(body)`, plus a warning naming the paths | Same as enforced |
 | Request shaping and drift equivalence | Apply | Apply |
 
 Findings at the paths `name` and `location` are attached to those attributes; all other findings are attached to `body`. The adapter renders each finding as ``"`<path>` <message>."`` and adds "Reported by the azapi resource plugin for `<type>`."
@@ -76,7 +76,7 @@ Findings at the paths `name` and `location` are attached to those attributes; al
 |---|---|
 | `Type` | ARM type, e.g. `Microsoft.KeyVault/vaults`. |
 | `Versions` | `plugins.From("YYYY-MM-DD")`: an open range. Alternatively `VersionRange{From, Until}`, where `From` is inclusive and `Until` is exclusive. Versions are compared on their date prefix, so `-preview` versions fall in by date. Ranges for the same type must not overlap; `NewRegistry` returns an error if they do. |
-| `Enforce` | Start with `false` (advisory). Set it to `true` only once the API behavior the rules predict has been confirmed live. |
+| `Enforce` | Start with `false` (advisory). Set it to `true` only once the API behavior the rules predict has been confirmed live. It decides only how `Error` findings are reported: replacements from `ForceNew`, `Replace` transitions and `CustomizeDiff` are planned in both modes, so add them only for changes the API is known to refuse in place, e.g. AzureRM `ForceNew` attributes. |
 | `Versioned []VersionedRules` | Rules that hold for part of `Versions` only, each set with its own `VersionRange` inside the plugin's: a property added in a later API version (`From`), or a behavior that ended (`Until`). `Rules` keeps what holds in every version. A version gets `Rules` plus every set that contains it; sets only add rules. Lists, `Validate` checks and `Requirements` are appended, the plugin's first; `CustomizeDiff` and `BeforePut` run the plugin's first. A path may appear in `Deprecated`, `Defaults`, `Transitions`, `PutDefaults`, `Equivalent` or `ListKeys` of only one set that applies to a version; `NewRegistry` returns an error otherwise. Versions no set covers and `Rules` leaves empty get no plugin. For a different `Enforce` mode per range, declare separate plugins with non-overlapping `Versions`. |
 | `Validate map[string][]Check` | Every check runs on every known, non-null value at the path. A missing, null or `Unknown` value is skipped. Add only what bicep does not already declare. |
 | `Deprecated map[string]string` | A `Warning` finding with the message for every known, non-null value at the path. |
@@ -105,7 +105,7 @@ For anything else, use `CheckFunc(func(v any) error)`. A check's error message m
 
 **Conditions:** `Equal`, `OneOf`, `HasPrefix`, `Compare(path, op, n)`, `ComparePaths(a, op, b)` with `LessThan`, `AtMost`, `GreaterThan`, `AtLeast`, `EqualPaths(a, b)`, `Present`, `Absent`, `Empty`, `And`, `Or`, `Not`. Strings compare ignoring case and Go integers as JSON numbers.
 
-**Transition matchers and constructors:** `Is(values...)`, `IsNot(values...)`, `IsTrue`, `IsFalse`, `IsSet`, `Unset`, `Creating`, `IsUnknownValue`, `Removed`; `Change` matchers `Decreased`, `Increased`, `Downgrade(order...)`, `Upgrade(order...)`; constructors `Immutable(message)`, `OneWay(from, to, outcome, message)`, `NoDecrease(outcome, message)`, `NoDowngrade(order, outcome, message)`.
+**Transition matchers and constructors:** `Is(values...)`, `IsNot(values...)`, `IsTrue`, `IsFalse`, `IsSet`, `Unset`, `Creating`, `IsUnknownValue`, `Removed`; `Change` matchers `Decreased`, `Increased`, `Downgrade(order...)`, `Upgrade(order...)`; constructors `Immutable(message)`, `OneWay(from, to, outcome, message)`, `NoDecrease(outcome, message)`, `NoDowngrade(order, outcome, message)`. Choose `Replace` when a new resource can take the planned value, and `Reject` when it cannot: the API refuses the value on create, or the deleted resource keeps the name (a Key Vault stays soft-deleted). `Immutable` rejects; for a property a new resource can take, use `ForceNew` instead.
 
 **Equivalences:** `IgnoreCase` (also for resource IDs), `CSVSetIgnoreCase(sep)`, `SetIgnoreCase` (string lists in any order and case), `IPv4HostAsCIDR32`, `Location`, `JSONText`, `RFC3339Equal`.
 

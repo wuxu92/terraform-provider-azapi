@@ -121,9 +121,12 @@ type Outcome int
 const (
 	// Allow accepts the change and stops evaluating transitions.
 	Allow Outcome = iota + 1
-	// Reject reports a finding: the API refuses the change.
+	// Reject reports a finding: the API refuses the change, and a new resource
+	// could not take the planned value either, e.g. the API refuses it on
+	// create, or the deleted resource keeps the name.
 	Reject
-	// Replace plans a replacement: the API cannot apply the change in place.
+	// Replace plans a replacement: the API cannot apply the change in place,
+	// but creates a resource with the planned value.
 	Replace
 	// Warn reports a warning finding: the API accepts the change, but not with
 	// the effect the configuration suggests.
@@ -143,7 +146,9 @@ type Transition struct {
 }
 
 // Immutable rejects any change once the property has a value; a planned value
-// that is not known yet is allowed.
+// that is not known yet is allowed. Use it when replacing the resource would
+// not help either, e.g. a Key Vault retention period: the deleted vault keeps
+// its name. For a property a new resource can take, use Rules.ForceNew.
 func Immutable(message string) []Transition {
 	return []Transition{
 		{To: IsUnknownValue, Outcome: Allow},
