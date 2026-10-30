@@ -38,7 +38,9 @@ import (
 // reads succeed, for role assignment replication. Plugins cannot add waits;
 // azapi_resource retries its read after create while it gets 404 or 403.
 //
-// The API rejections have not been confirmed live, so the plugin is advisory.
+// The API rejections have not been confirmed live, so the plugin is advisory:
+// its findings are warnings. The principalId replacement, which AzureRM also
+// makes (principal_id is ForceNew), is planned.
 func RoleAssignments() plugins.Plugin {
 	return plugins.Plugin{
 		Type:     "Microsoft.Authorization/roleAssignments",

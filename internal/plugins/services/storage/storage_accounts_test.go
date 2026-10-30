@@ -59,7 +59,6 @@ func TestStorageAccountValidate(t *testing.T) {
 		{"identity not a user-assigned identity", account("StorageV2", "Standard_LRS", map[string]any{
 			"encryption": map[string]any{"identity": map[string]any{"userAssignedIdentity": subnetID}},
 		}), "properties.encryption.identity.userAssignedIdentity"},
-		{"large file shares disabled", account("StorageV2", "Standard_LRS", map[string]any{"largeFileSharesState": "disabled"}), "properties.largeFileSharesState"},
 	}
 	for _, c := range cases {
 		f := p.Validate(c.doc)
@@ -153,6 +152,12 @@ func TestStorageAccountPlanDiffUpdate(t *testing.T) {
 		{"unlocked to locked", immut("Unlocked"), immut("Locked"), false, false, false},
 		{"disabled to locked", immut("Disabled"), immut("Locked"), false, true, false},
 		{"locked to unlocked", immut("Locked"), immut("Unlocked"), true, false, false},
+		{"large file shares disabled",
+			account("StorageV2", "Standard_LRS", map[string]any{"largeFileSharesState": "Enabled"}),
+			account("StorageV2", "Standard_LRS", map[string]any{"largeFileSharesState": "disabled"}), true, false, false},
+		{"large file shares enabled",
+			account("StorageV2", "Standard_LRS", map[string]any{"largeFileSharesState": "Disabled"}),
+			account("StorageV2", "Standard_LRS", map[string]any{"largeFileSharesState": "Enabled"}), false, false, false},
 		{"sas policy removed",
 			account("StorageV2", "Standard_LRS", map[string]any{"sasPolicy": map[string]any{"sasExpirationPeriod": "1.00:00:00"}}),
 			plain("StorageV2", "Standard_LRS"), false, false, true},
@@ -173,10 +178,10 @@ func TestStorageAccountPlanDiffUpdate(t *testing.T) {
 	}
 }
 
-// TestStorageAccountForceNewNewlyConfigured checks that configuring a ForceNew
-// property the state lacks replaces the account only when the value differs
-// from the account's: the last read, else the API default.
-func TestStorageAccountForceNewNewlyConfigured(t *testing.T) {
+// TestStorageAccountReplaceNewlyConfigured checks that configuring a property
+// the state lacks replaces the account only when the change from the account's
+// value needs it: the last read, else the API default.
+func TestStorageAccountReplaceNewlyConfigured(t *testing.T) {
 	p := accountPlugin(t)
 	prior := account("StorageV2", "Standard_LRS", map[string]any{})
 	encryption := func(infra bool) map[string]any {
@@ -192,6 +197,8 @@ func TestStorageAccountForceNewNewlyConfigured(t *testing.T) {
 		{"dns endpoint as read", map[string]any{"dnsEndpointType": "AzureDnsZone"}, map[string]any{"dnsEndpointType": "AzureDnsZone"}, false},
 		{"dns endpoint other than the default", map[string]any{"dnsEndpointType": "AzureDnsZone"}, nil, true},
 		{"infrastructure encryption other than read", encryption(false), encryption(true), true},
+		{"large file shares disabled while enabled", map[string]any{"largeFileSharesState": "Disabled"}, map[string]any{"largeFileSharesState": "Enabled"}, true},
+		{"large file shares disabled while disabled", map[string]any{"largeFileSharesState": "Disabled"}, nil, false},
 	}
 	for _, c := range cases {
 		var remote map[string]any
@@ -224,6 +231,15 @@ func TestStorageAccountPreparePut(t *testing.T) {
 			encryption(map[string]any{"requireInfrastructureEncryption": false})},
 		{"update without encryption adds none", map[string]any{"properties": map[string]any{"allowBlobPublicAccess": false}}, remote,
 			map[string]any{"properties": map[string]any{"allowBlobPublicAccess": false}}},
+		{"disabled large file shares are not sent on create",
+			map[string]any{"properties": map[string]any{"largeFileSharesState": "Disabled", "allowBlobPublicAccess": false}}, nil,
+			map[string]any{"properties": map[string]any{"allowBlobPublicAccess": false}}},
+		{"disabled large file shares are not sent on update",
+			map[string]any{"properties": map[string]any{"largeFileSharesState": "disabled"}}, remote,
+			map[string]any{"properties": map[string]any{}}},
+		{"enabled large file shares are sent",
+			map[string]any{"properties": map[string]any{"largeFileSharesState": "Enabled"}}, nil,
+			map[string]any{"properties": map[string]any{"largeFileSharesState": "Enabled"}}},
 	}
 	for _, c := range cases {
 		p.PreparePut(&plugins.Put{Body: c.body, Remote: c.remote})

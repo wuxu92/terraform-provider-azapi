@@ -11,8 +11,9 @@ import (
 // Rules port AzureRM's azurerm_storage_account validation (validate.StorageAccountIpRule,
 // the subnet, resource access rule, customer-managed key and Active Directory
 // arguments, the ForceNew schema attributes, the CustomizeDiff for account_kind,
-// account_tier, account_replication_type, access_tier, is_hns_enabled and
-// immutability_policy.state, the create-time checks for nfsv3_enabled,
+// account_tier, account_replication_type, access_tier, is_hns_enabled,
+// immutability_policy.state and large_file_share_enabled (ForceNew from true
+// to false), the create-time checks for nfsv3_enabled,
 // infrastructure_encryption_enabled, large_file_share_enabled, the queue/table
 // encryption key types, customer_managed_key and azure_files_authentication,
 // the update that resends requireInfrastructureEncryption, the sas_policy that
@@ -27,7 +28,8 @@ import (
 //     changed once Locked"
 //
 // The rules have not been confirmed against the live API, so the plugin is
-// advisory.
+// advisory: its findings are warnings. Its replacements, which follow
+// AzureRM's ForceNew attributes and CustomizeDiff, are planned.
 func StorageAccounts() plugins.Plugin {
 	return plugins.Plugin{
 		Type:     "Microsoft.Storage/storageAccounts",
@@ -44,9 +46,6 @@ func StorageAccounts() plugins.Plugin {
 				},
 				"properties.encryption.keyvaultproperties.keyvaulturi":                                  {plugins.URL("https")},
 				"properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainGuid": {plugins.UUID},
-				"properties.largeFileSharesState": {plugins.Forbid(
-					"the API rejects Disabled on create and update, and large file shares cannot be disabled once enabled; omit the property to leave them disabled",
-					"Disabled")},
 			},
 			// The values Azure uses when the property is omitted (AzureRM's schema
 			// defaults). Conditions read them, and ForceNew compares with them
@@ -184,6 +183,13 @@ func StorageAccounts() plugins.Plugin {
 					{From: plugins.IsNot("Unlocked"), To: plugins.Is("Locked"), Outcome: plugins.Reject,
 						Message: "cannot change from {from} to Locked: only an Unlocked policy can be locked"},
 				},
+				// Large file shares cannot be disabled once enabled, so disabling
+				// them needs a new account. RemotePaths lets this see shares enabled
+				// outside this configuration.
+				"properties.largeFileSharesState": {
+					plugins.OneWay("Enabled", "Disabled", plugins.Replace,
+						"cannot change from Enabled to Disabled in place: large file shares cannot be disabled once enabled, so the resource must be replaced"),
+				},
 				// An update request without the policy leaves it in place.
 				"properties.sasPolicy": {
 					{To: plugins.Removed, Outcome: plugins.Warn,
@@ -196,9 +202,17 @@ func StorageAccounts() plugins.Plugin {
 				Message: "Azure Storage no longer supports TLS 1.0 and 1.1; use TLS1_2",
 			}},
 			CustomizeDiff: checkAccountSkuChange,
+			RemotePaths:   []string{"properties.largeFileSharesState"},
 			// An update that sends the encryption object must resend
 			// requireInfrastructureEncryption, or the API rejects it.
 			KeepRemote: []string{"properties.encryption.requireInfrastructureEncryption"},
+			// The API rejects largeFileSharesState = Disabled on create and update.
+			// An account created without it has large file shares disabled, and an
+			// update without it leaves them as they are, so Disabled is not sent.
+			Strip: []plugins.StripRule{{
+				Path: "properties.largeFileSharesState",
+				When: plugins.Equal("properties.largeFileSharesState", "Disabled"),
+			}},
 			Equivalent: map[string]plugins.Equivalence{
 				"properties.networkAcls.bypass": plugins.CSVSetIgnoreCase(","),
 				"extendedLocation.name":         plugins.Location,
