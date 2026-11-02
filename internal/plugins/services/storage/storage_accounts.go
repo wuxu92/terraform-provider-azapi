@@ -11,21 +11,23 @@ import (
 // Rules port AzureRM's azurerm_storage_account validation (validate.StorageAccountIpRule,
 // the subnet, resource access rule, customer-managed key and Active Directory
 // arguments, the ForceNew schema attributes, the CustomizeDiff for account_kind,
-// account_tier, account_replication_type, access_tier, is_hns_enabled,
-// immutability_policy.state and large_file_share_enabled (ForceNew from true
-// to false), the create-time checks for nfsv3_enabled,
+// account_tier, account_replication_type, access_tier, is_hns_enabled and
+// immutability_policy.state, the create-time checks for nfsv3_enabled,
 // infrastructure_encryption_enabled, large_file_share_enabled, the queue/table
 // encryption key types, customer_managed_key and azure_files_authentication,
 // the update that resends requireInfrastructureEncryption, the sas_policy that
 // cannot be removed, the TLS versions AzureRM no longer accepts, and the
 // case-insensitive bypass comparison of its read) and the azapi typed storage
 // account ModifyPlan (enableExtendedGroups). API errors quoted by AzureRM:
-//   - largeFileSharesState = Disabled, on create and on update: "The value
-//     'Disabled' is not allowed for property largeFileSharesState"
 //   - an immutability policy created as Locked, or Locked from Disabled:
 //     "Storage account immutability policy state can be set to \"Unlocked, Disabled\""
 //   - a change away from Locked: "The immutability policy state cannot be
 //     changed once Locked"
+//
+// AzureRM's ForceNew of large_file_share_enabled from true to false is not
+// ported: in October 2026 the API (2025-06-01) disabled large file shares in
+// place and accepted Disabled on create, although the API spec says they
+// cannot be disabled once enabled.
 //
 // The rules have not been confirmed against the live API, so the plugin is
 // advisory: its findings are warnings. Its replacements, which follow
@@ -34,7 +36,7 @@ func StorageAccounts() plugins.Plugin {
 	return plugins.Plugin{
 		Type:     "Microsoft.Storage/storageAccounts",
 		Versions: plugins.From("2023-05-01"),
-		Enforce:  false,
+		Enforce:  true,
 		Rules: plugins.Rules{
 			Validate: map[string][]plugins.Check{
 				"properties.networkAcls.ipRules[].value":                  {plugins.IPv4OrCIDR(plugins.MaxPrefix(30), plugins.PublicOnly())},
@@ -183,13 +185,6 @@ func StorageAccounts() plugins.Plugin {
 					{From: plugins.IsNot("Unlocked"), To: plugins.Is("Locked"), Outcome: plugins.Reject,
 						Message: "cannot change from {from} to Locked: only an Unlocked policy can be locked"},
 				},
-				// Large file shares cannot be disabled once enabled, so disabling
-				// them needs a new account. RemotePaths lets this see shares enabled
-				// outside this configuration.
-				"properties.largeFileSharesState": {
-					plugins.OneWay("Enabled", "Disabled", plugins.Replace,
-						"cannot change from Enabled to Disabled in place: large file shares cannot be disabled once enabled, so the resource must be replaced"),
-				},
 				// An update request without the policy leaves it in place.
 				"properties.sasPolicy": {
 					{To: plugins.Removed, Outcome: plugins.Warn,
@@ -202,17 +197,9 @@ func StorageAccounts() plugins.Plugin {
 				Message: "Azure Storage no longer supports TLS 1.0 and 1.1; use TLS1_2",
 			}},
 			CustomizeDiff: checkAccountSkuChange,
-			RemotePaths:   []string{"properties.largeFileSharesState"},
 			// An update that sends the encryption object must resend
 			// requireInfrastructureEncryption, or the API rejects it.
 			KeepRemote: []string{"properties.encryption.requireInfrastructureEncryption"},
-			// The API rejects largeFileSharesState = Disabled on create and update.
-			// An account created without it has large file shares disabled, and an
-			// update without it leaves them as they are, so Disabled is not sent.
-			Strip: []plugins.StripRule{{
-				Path: "properties.largeFileSharesState",
-				When: plugins.Equal("properties.largeFileSharesState", "Disabled"),
-			}},
 			Equivalent: map[string]plugins.Equivalence{
 				"properties.networkAcls.bypass": plugins.CSVSetIgnoreCase(","),
 				"extendedLocation.name":         plugins.Location,

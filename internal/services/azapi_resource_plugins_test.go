@@ -214,10 +214,7 @@ func TestAccGenericResource_resourcePluginsStorageAccounts(t *testing.T) {
         ipRules       = [{ value = "10.0.0.1", action = "Allow" }]
       }
 `
-	// The plugin does not send largeFileSharesState = Disabled, which the API
-	// rejects on create.
 	const infrastructureEncryption = `
-      largeFileSharesState = "Disabled"
       encryption = {
         keySource                       = "Microsoft.Storage"
         requireInfrastructureEncryption = true
