@@ -152,12 +152,6 @@ func TestStorageAccountPlanDiffUpdate(t *testing.T) {
 		{"unlocked to locked", immut("Unlocked"), immut("Locked"), false, false, false},
 		{"disabled to locked", immut("Disabled"), immut("Locked"), false, true, false},
 		{"locked to unlocked", immut("Locked"), immut("Unlocked"), true, false, false},
-		{"large file shares disabled",
-			account("StorageV2", "Standard_LRS", map[string]any{"largeFileSharesState": "Enabled"}),
-			account("StorageV2", "Standard_LRS", map[string]any{"largeFileSharesState": "disabled"}), true, false, false},
-		{"large file shares enabled",
-			account("StorageV2", "Standard_LRS", map[string]any{"largeFileSharesState": "Disabled"}),
-			account("StorageV2", "Standard_LRS", map[string]any{"largeFileSharesState": "Enabled"}), false, false, false},
 		{"sas policy removed",
 			account("StorageV2", "Standard_LRS", map[string]any{"sasPolicy": map[string]any{"sasExpirationPeriod": "1.00:00:00"}}),
 			plain("StorageV2", "Standard_LRS"), false, false, true},
@@ -197,8 +191,6 @@ func TestStorageAccountReplaceNewlyConfigured(t *testing.T) {
 		{"dns endpoint as read", map[string]any{"dnsEndpointType": "AzureDnsZone"}, map[string]any{"dnsEndpointType": "AzureDnsZone"}, false},
 		{"dns endpoint other than the default", map[string]any{"dnsEndpointType": "AzureDnsZone"}, nil, true},
 		{"infrastructure encryption other than read", encryption(false), encryption(true), true},
-		{"large file shares disabled while enabled", map[string]any{"largeFileSharesState": "Disabled"}, map[string]any{"largeFileSharesState": "Enabled"}, true},
-		{"large file shares disabled while disabled", map[string]any{"largeFileSharesState": "Disabled"}, nil, false},
 	}
 	for _, c := range cases {
 		var remote map[string]any
@@ -231,15 +223,6 @@ func TestStorageAccountPreparePut(t *testing.T) {
 			encryption(map[string]any{"requireInfrastructureEncryption": false})},
 		{"update without encryption adds none", map[string]any{"properties": map[string]any{"allowBlobPublicAccess": false}}, remote,
 			map[string]any{"properties": map[string]any{"allowBlobPublicAccess": false}}},
-		{"disabled large file shares are not sent on create",
-			map[string]any{"properties": map[string]any{"largeFileSharesState": "Disabled", "allowBlobPublicAccess": false}}, nil,
-			map[string]any{"properties": map[string]any{"allowBlobPublicAccess": false}}},
-		{"disabled large file shares are not sent on update",
-			map[string]any{"properties": map[string]any{"largeFileSharesState": "disabled"}}, remote,
-			map[string]any{"properties": map[string]any{}}},
-		{"enabled large file shares are sent",
-			map[string]any{"properties": map[string]any{"largeFileSharesState": "Enabled"}}, nil,
-			map[string]any{"properties": map[string]any{"largeFileSharesState": "Enabled"}}},
 	}
 	for _, c := range cases {
 		p.PreparePut(&plugins.Put{Body: c.body, Remote: c.remote})

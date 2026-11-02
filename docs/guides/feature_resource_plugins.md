@@ -124,12 +124,10 @@ Replacement:
 - A `kind` change other than `Storage` or `BlobStorage` to `StorageV2`.
 - A `sku.name` tier change (`Standard` / `Premium`), or a replication change across the zonal boundary other than to its migration pair (`LRS`/`ZRS`, `GRS`/`GZRS`, `RAGRS`/`RAGZRS`).
 - Any change of a `Locked` immutability policy state.
-- `properties.largeFileSharesState` changing from `Enabled` to `Disabled`: large file shares cannot be disabled once enabled.
 
 Request adjustments:
 
 - An update that sends `properties.encryption` without `requireInfrastructureEncryption` resends the account's current value, which the API requires.
-- `properties.largeFileSharesState = Disabled` is not sent, because the API rejects the value. A new account then has large file shares disabled, and an existing account keeps its current setting; disabling them on an account that has them enabled replaces it (see Replacement).
 
 Drift:
 
