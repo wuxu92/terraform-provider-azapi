@@ -190,8 +190,10 @@ func (p *Plugin) fallback(remote, prior map[string]any) func(at path, raw string
 type Put struct {
 	// Body is the request body, edited in place.
 	Body map[string]any
-	// Remote is the resource as Azure returns it before an update; nil on
-	// create.
+	// Update is true when the request updates an existing resource.
+	Update bool
+	// Remote is the resource as Azure returns it before an update when
+	// PutNeedsRemote reports true; nil otherwise.
 	Remote map[string]any
 }
 
@@ -200,8 +202,8 @@ func (p *Plugin) PutNeedsRemote() bool {
 	return len(p.keepRemote) != 0 || len(p.putDefaults) != 0 || len(p.strip) != 0 || p.Rules.BeforePut != nil
 }
 
-// PreparePut shapes the request body: on update KeepRemote, then PutDefaults,
-// Strip and BeforePut.
+// PreparePut shapes the request body: on update KeepRemote and CreateOnly,
+// then PutDefaults, Strip and BeforePut.
 func (p *Plugin) PreparePut(put *Put) {
 	if put.Remote != nil {
 		for _, kp := range p.keepRemote {
@@ -212,6 +214,11 @@ func (p *Plugin) PreparePut(put *Put) {
 			if v := lookupValue(put.Remote, kp); v != nil {
 				obj[key] = v
 			}
+		}
+	}
+	if put.Update {
+		for _, c := range p.createOnly {
+			c.delete(put.Body)
 		}
 	}
 	s := scope{doc: put.Body, fallback: p.fallback(put.Remote, nil)}

@@ -84,6 +84,7 @@ Plan-time checks:
 Request adjustments:
 
 - The Key Vault API rejects a request without `properties.accessPolicies`, even for vaults that use RBAC authorization. When `body` omits it, the provider sends an empty list on create and the vault's current access policies on update, so policies managed outside the resource are kept. Set `accessPolicies = []` to remove all access policies.
+- `properties.createMode` is sent only on create. With `createMode = "recover"`, Azure accepts an update request but applies none of it, `tags` included, so updates omit it.
 
 Drift:
 

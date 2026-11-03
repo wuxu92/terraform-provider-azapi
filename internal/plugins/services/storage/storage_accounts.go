@@ -7,37 +7,10 @@ import (
 )
 
 // StorageAccounts returns the plugin for Microsoft.Storage/storageAccounts.
-//
-// Rules port AzureRM's azurerm_storage_account validation (validate.StorageAccountIpRule,
-// the subnet, resource access rule, customer-managed key and Active Directory
-// arguments, the ForceNew schema attributes, the CustomizeDiff for account_kind,
-// account_tier, account_replication_type, access_tier, is_hns_enabled and
-// immutability_policy.state, the create-time checks for nfsv3_enabled,
-// infrastructure_encryption_enabled, large_file_share_enabled, the queue/table
-// encryption key types, customer_managed_key and azure_files_authentication,
-// the access_tier sent as Hot on create and as the current tier on update,
-// the update that resends requireInfrastructureEncryption, the sas_policy that
-// cannot be removed, the TLS versions AzureRM no longer accepts, and the
-// case-insensitive bypass comparison of its read) and the azapi typed storage
-// account ModifyPlan (enableExtendedGroups). API errors quoted by AzureRM:
-//   - an immutability policy created as Locked, or Locked from Disabled:
-//     "Storage account immutability policy state can be set to \"Unlocked, Disabled\""
-//   - a change away from Locked: "The immutability policy state cannot be
-//     changed once Locked"
-//
-// AzureRM's ForceNew of large_file_share_enabled from true to false is not
-// ported: in October 2026 the API (2025-06-01) disabled large file shares in
-// place and accepted Disabled on create, although the API spec says they
-// cannot be disabled once enabled.
-//
-// The properties AzureRM limits to the SDK's enum values are limited to the
-// values the API version's definition declares.
-//
-// The rules have not been confirmed against the live API, so the plugin is
-// advisory: its findings are warnings. Its replacements, which follow
-// AzureRM's ForceNew attributes and CustomizeDiff, are planned.
+// largeFileSharesState is not ForceNew: the API disables it in place (seen live
+// with API version 2025-06-01).
 func StorageAccounts() plugins.Plugin {
-	// Only these kinds have an access tier, and the API requires it for them.
+	// Only these kinds have an access tier.
 	hasAccessTier := plugins.OneOf("kind", "BlobStorage", "FileStorage", "StorageV2")
 	return plugins.Plugin{
 		Type:     "Microsoft.Storage/storageAccounts",
@@ -69,9 +42,7 @@ func StorageAccounts() plugins.Plugin {
 				"properties.azureFilesIdentityBasedAuthentication.defaultSharePermission":  {plugins.KnownValues()},
 				"properties.azureFilesIdentityBasedAuthentication.directoryServiceOptions": {plugins.KnownValues()},
 			},
-			// The values Azure uses when the property is omitted (AzureRM's schema
-			// defaults). Conditions read them, and ForceNew compares with them
-			// when neither the state nor the last read has the property.
+			// Azure's values when the property is omitted.
 			Defaults: map[string]any{
 				"properties.dnsEndpointType":                            "Standard",
 				"properties.encryption.requireInfrastructureEncryption": false,
@@ -180,8 +151,6 @@ func StorageAccounts() plugins.Plugin {
 				"properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.netBiosDomainName",
 			)...),
 			Transitions: map[string][]plugins.Transition{
-				// Storage and BlobStorage upgrade to StorageV2 in place, and Azure no
-				// longer provisions the retired Storage and BlobStorage kinds.
 				"kind": {
 					{From: plugins.Unset, Outcome: plugins.Allow},
 					{To: plugins.IsUnknownValue, Outcome: plugins.Replace,
@@ -192,9 +161,6 @@ func StorageAccounts() plugins.Plugin {
 					{Outcome: plugins.Replace,
 						Message: "cannot change from {from} to {to} in place, so the resource must be replaced"},
 				},
-				// A new policy starts Disabled or Unlocked, only Unlocked can become
-				// Locked, and a Locked policy cannot change, so leaving Locked needs a
-				// new account.
 				"properties.immutableStorageWithVersioning.immutabilityPolicy.state": {
 					{To: plugins.IsUnknownValue, Outcome: plugins.Allow},
 					{From: plugins.Unset, To: plugins.IsNot("Disabled", "Unlocked"), Outcome: plugins.Reject,
@@ -205,7 +171,6 @@ func StorageAccounts() plugins.Plugin {
 					{From: plugins.IsNot("Unlocked"), To: plugins.Is("Locked"), Outcome: plugins.Reject,
 						Message: "cannot change from {from} to Locked: only an Unlocked policy can be locked"},
 				},
-				// An update request without the policy leaves it in place.
 				"properties.sasPolicy": {
 					{To: plugins.Removed, Outcome: plugins.Warn,
 						Message: "is removed from the configuration, but Azure keeps the existing SAS policy: it cannot be removed once set"},
@@ -217,12 +182,9 @@ func StorageAccounts() plugins.Plugin {
 				Message: "Azure Storage no longer supports TLS 1.0 and 1.1; use TLS1_2",
 			}},
 			CustomizeDiff: checkAccountSkuChange,
-			// The API rejects a request without accessTier for the kinds that
-			// have one. As AzureRM does, a new account gets Hot and an update
-			// resends the account's current tier.
+			// The API requires accessTier for these kinds.
 			PutDefaults: []plugins.PutDefault{{Path: "properties.accessTier", Value: "Hot", When: hasAccessTier}},
-			// An update that sends the encryption object must resend
-			// requireInfrastructureEncryption, or the API rejects it.
+			// The API rejects an encryption update without this property.
 			KeepRemote: []string{"properties.encryption.requireInfrastructureEncryption"},
 			Equivalent: map[string]plugins.Equivalence{
 				"properties.networkAcls.bypass": plugins.CSVSetIgnoreCase(","),
@@ -232,22 +194,16 @@ func StorageAccounts() plugins.Plugin {
 	}
 }
 
-// accountSkuNamePath is read by checkAccountSkuChange, which the resolve gate
-// does not cover.
 const accountSkuNamePath = "sku.name"
 
-// accountZonalMigrationPairs lists the replication changes that Azure migrates
-// in place across the zonal boundary; any other zonal change needs a new
-// account.
+// accountZonalMigrationPairs are the zonal changes Azure migrates in place.
 var accountZonalMigrationPairs = map[string]string{
 	"LRS": "ZRS", "GRS": "GZRS", "RAGRS": "RAGZRS",
 	"ZRS": "LRS", "GZRS": "GRS", "RAGZRS": "RAGRS",
 }
 
-// checkAccountSkuChange replaces the account when the tier (Standard/Premium)
-// changes, or when the replication crosses the zonal boundary other than to its
-// migration pair (LRS<->ZRS, GRS<->GZRS, RAGRS<->RAGZRS). It is custom code
-// because both rules compare parts of sku.name across prior and planned.
+// checkAccountSkuChange replaces the account when the tier changes, or when the
+// replication crosses the zonal boundary other than to its migration pair.
 func checkAccountSkuChange(d plugins.Diff) plugins.DiffResult {
 	replace := func(format string, args ...any) plugins.DiffResult {
 		return plugins.DiffResult{Replace: []plugins.Finding{plugins.Findingf(accountSkuNamePath, format, args...)}}

@@ -162,7 +162,7 @@ func TestVaultRBACIgnoresAccessPolicies(t *testing.T) {
 	}
 }
 
-func TestVaultPreparePutAccessPolicies(t *testing.T) {
+func TestVaultPreparePut(t *testing.T) {
 	p := vaultPlugin(t)
 	remotePolicies := []any{map[string]any{"objectId": "026783dd-f731-44d5-8abd-ddf562c33b40"}}
 	remote := map[string]any{"properties": map[string]any{"accessPolicies": remotePolicies}}
@@ -196,9 +196,21 @@ func TestVaultPreparePutAccessPolicies(t *testing.T) {
 			remote,
 			map[string]any{"properties": map[string]any{"accessPolicies": []any{}}},
 		},
+		{
+			"create sends createMode",
+			map[string]any{"properties": map[string]any{"createMode": "recover", "accessPolicies": []any{}}},
+			nil,
+			map[string]any{"properties": map[string]any{"createMode": "recover", "accessPolicies": []any{}}},
+		},
+		{
+			"update omits createMode, which would keep the remote policies",
+			map[string]any{"properties": map[string]any{"createMode": "recover", "accessPolicies": []any{}}},
+			remote,
+			map[string]any{"properties": map[string]any{"accessPolicies": []any{}}},
+		},
 	}
 	for _, c := range cases {
-		p.PreparePut(&plugins.Put{Body: c.body, Remote: c.remote})
+		p.PreparePut(&plugins.Put{Body: c.body, Update: c.remote != nil, Remote: c.remote})
 		if !reflect.DeepEqual(c.body, c.want) {
 			t.Errorf("%s: body = %v, want %v", c.name, c.body, c.want)
 		}

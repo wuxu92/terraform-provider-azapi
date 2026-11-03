@@ -213,7 +213,7 @@ func TestRoleAssignmentPreparePutClearsRemovedProperties(t *testing.T) {
 		},
 	}
 	for _, c := range cases {
-		p.PreparePut(&plugins.Put{Body: c.body, Remote: c.remote})
+		p.PreparePut(&plugins.Put{Body: c.body, Update: c.remote != nil, Remote: c.remote})
 		if !reflect.DeepEqual(c.body, c.want) {
 			t.Errorf("%s: body = %v, want %v", c.name, c.body, c.want)
 		}
