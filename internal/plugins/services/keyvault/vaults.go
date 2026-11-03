@@ -4,29 +4,8 @@ import (
 	"github.com/Azure/terraform-provider-azapi/internal/plugins"
 )
 
-// Vaults returns the plugin for Microsoft.KeyVault/vaults.
-//
-// Rules port AzureRM's azurerm_key_vault validation (validate.VaultName,
-// access_policy_schema.go, the network_acls and soft_delete_retention_days
-// schema, the access policy limit, the subnet IDs of network rules, the
-// update-time retention check and the case-insensitive and set comparisons of
-// its read). The API rejections they predict were confirmed against the live
-// API (2023-02-01 and 2025-05-01):
-//   - an unknown access-policy permission: "An invalid value was provided for
-//     'accessPolicies[0].Permissions.keys'"
-//   - softDeleteRetentionInDays outside 7-90
-//   - enablePurgeProtection = false: "cannot be set to false"
-//   - a retention change: "has been set already and it can't be modified"
-//   - a PUT without accessPolicies: "The parameter accessPolicies is not
-//     specified", with or without RBAC authorization
-//
-// Permissions, network ACL values and the SKU family are limited to the values
-// the API version's definition declares. Some versions' definitions omit
-// permissions that the others declare ("all" and the key release and rotation
-// permissions), so those are accepted in every version.
-//
-// The bicep definition states that access policies are ignored when RBAC
-// authorization is enabled; that rule is a warning.
+// Vaults returns the plugin for Microsoft.KeyVault/vaults. The API errors its
+// rules predict were confirmed live.
 func Vaults() plugins.Plugin {
 	return plugins.Plugin{
 		Type:     "Microsoft.KeyVault/vaults",
@@ -63,18 +42,16 @@ func Vaults() plugins.Plugin {
 					Severity: plugins.Warning,
 				},
 			},
-			// The retention is fixed once set, also when it was set outside this
-			// configuration, which RemotePaths makes visible.
+			// RemotePaths also catches a retention set outside this configuration.
 			Transitions: map[string][]plugins.Transition{
 				"properties.softDeleteRetentionInDays": plugins.Immutable(
 					"cannot change from {from} to {to}: the retention period is fixed once set; create a new vault to use a different period"),
 			},
 			RemotePaths: []string{"properties.softDeleteRetentionInDays"},
-			// The API rejects a PUT without accessPolicies even when the vault
-			// uses RBAC authorization. A new vault gets an empty list; an update
-			// keeps the policies Azure reports, so policies managed outside this
-			// resource survive. Configure accessPolicies = [] to remove them.
+			// The API requires accessPolicies, even with RBAC authorization.
 			PutDefaults: []plugins.PutDefault{{Path: "properties.accessPolicies", Value: []any{}}},
+			// A PUT with createMode "recover" on an existing vault changes nothing.
+			CreateOnly: []string{"properties.createMode"},
 			Equivalent: map[string]plugins.Equivalence{
 				"properties.sku.name":                                  plugins.IgnoreCase,
 				"properties.networkAcls.defaultAction":                 plugins.IgnoreCase,

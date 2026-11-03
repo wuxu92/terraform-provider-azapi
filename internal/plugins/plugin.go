@@ -46,6 +46,7 @@ type Plugin struct {
 	remote      []path
 	putDefaults []putDefault
 	keepRemote  []path
+	createOnly  []path
 	strip       []stripRule
 	equivalent  map[string]Equivalence
 	listKeys    map[string]string
@@ -103,6 +104,10 @@ type Rules struct {
 	// resource when the request has the parent object but omits the property.
 	// Array markers are not allowed.
 	KeepRemote []string
+	// CreateOnly lists paths an update request omits: properties the API
+	// applies only when it creates the resource. Array markers are not
+	// allowed.
+	CreateOnly []string
 	// Strip deletes properties from the request when their condition holds
 	// for it.
 	Strip []StripRule
@@ -303,6 +308,9 @@ func (p *Plugin) compile() error {
 		p.putDefaults[i] = putDefault{path: parsed, PutDefault: d}
 	}
 	if p.keepRemote, err = flatRefs("keep_remote", r.KeepRemote...); err != nil {
+		return err
+	}
+	if p.createOnly, err = flatRefs("create_only", r.CreateOnly...); err != nil {
 		return err
 	}
 	p.strip = make([]stripRule, len(r.Strip))

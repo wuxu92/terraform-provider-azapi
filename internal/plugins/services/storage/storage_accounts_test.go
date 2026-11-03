@@ -234,7 +234,7 @@ func TestStorageAccountPreparePut(t *testing.T) {
 			map[string]any{"properties": map[string]any{"allowBlobPublicAccess": false}}},
 	}
 	for _, c := range cases {
-		p.PreparePut(&plugins.Put{Body: c.body, Remote: c.remote})
+		p.PreparePut(&plugins.Put{Body: c.body, Update: c.remote != nil, Remote: c.remote})
 		if !reflect.DeepEqual(c.body, c.want) {
 			t.Errorf("%s: body = %v, want %v", c.name, c.body, c.want)
 		}
@@ -266,7 +266,7 @@ func TestStorageAccountAccessTier(t *testing.T) {
 		{"upgrade from Storage gets the default", account("StorageV2", "Standard_LRS", map[string]any{}), account("Storage", "Standard_LRS", map[string]any{}), "Hot"},
 	}
 	for _, c := range cases {
-		p.PreparePut(&plugins.Put{Body: c.body, Remote: c.remote})
+		p.PreparePut(&plugins.Put{Body: c.body, Update: c.remote != nil, Remote: c.remote})
 		if got := tier(c.body); got != c.want {
 			t.Errorf("%s: accessTier = %v, want %v", c.name, got, c.want)
 		}

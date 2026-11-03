@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -401,7 +402,7 @@ func (k knownValues) Check(any) error { return nil }
 // bind returns the check for the declared values plus the extra values the
 // declaration lacks.
 func (k knownValues) bind(declared []string) Check {
-	values := oneOfIgnoreCase(declared[:len(declared):len(declared)])
+	values := oneOfIgnoreCase(slices.Clip(declared))
 	for _, extra := range k.extra {
 		if !values.acceptsLiteral(extra) {
 			values = append(values, extra)

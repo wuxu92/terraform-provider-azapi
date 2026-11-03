@@ -1016,7 +1016,7 @@ func (r *AzapiResource) CreateUpdate(ctx context.Context, requestConfig tfsdk.Co
 	}
 
 	if plugin != nil {
-		put := plugins.Put{Body: body}
+		put := plugins.Put{Body: body, Update: !isNewResource}
 		if !isNewResource && plugin.PutNeedsRemote() {
 			put.Remote, _ = existing.(map[string]interface{})
 		}

@@ -273,6 +273,7 @@ func TestVersionedRulesKeepEveryRule(t *testing.T) {
 		RemotePaths:   []string{"properties.h"},
 		PutDefaults:   []plugins.PutDefault{{Path: "properties.i", Value: "x"}},
 		KeepRemote:    []string{"properties.j"},
+		CreateOnly:    []string{"properties.n"},
 		Strip:         []plugins.StripRule{{Path: "properties.k", When: plugins.Present("properties.k")}},
 		BeforePut:     func(*plugins.Put) {},
 		Equivalent:    map[string]plugins.Equivalence{"properties.l": plugins.IgnoreCase},
@@ -737,6 +738,24 @@ func TestPreparePut(t *testing.T) {
 	if testPlugin(t, plugins.Rules{ForceNew: []string{"properties.a"}}).PutNeedsRemote() {
 		t.Error("ForceNew alone: PutNeedsRemote = true, want false")
 	}
+
+	// CreateOnly reads no remote values: an update without them still omits
+	// the property, and a create sends it.
+	createOnly := testPlugin(t, plugins.Rules{CreateOnly: []string{"properties.mode"}})
+	if createOnly.PutNeedsRemote() {
+		t.Error("CreateOnly alone: PutNeedsRemote = true, want false")
+	}
+	for _, update := range []bool{false, true} {
+		body := props(map[string]any{"mode": "recover", "tier": "Hot"})
+		createOnly.PreparePut(&plugins.Put{Body: body, Update: update})
+		want := props(map[string]any{"mode": "recover", "tier": "Hot"})
+		if update {
+			want = props(map[string]any{"tier": "Hot"})
+		}
+		if !reflect.DeepEqual(body, want) {
+			t.Errorf("Update=%v: body = %v, want %v", update, body, want)
+		}
+	}
 }
 
 func TestEquivalences(t *testing.T) {
@@ -810,6 +829,7 @@ func TestResolveRulePaths(t *testing.T) {
 				"properties.publicNetworkAcces":        {{Outcome: plugins.Allow}},
 			},
 			KeepRemote: []string{"properties.accessPolicie"},
+			CreateOnly: []string{"properties.createMod"},
 			Equivalent: map[string]plugins.Equivalence{"properties.networkAcls.ipRules[].valu": plugins.IgnoreCase},
 			ListKeys:   map[string]string{"properties.networkAcls.ipRules": "valu"},
 		},
@@ -822,7 +842,7 @@ func TestResolveRulePaths(t *testing.T) {
 	joined := strings.Join(got, "\n")
 	for _, typo := range []string{
 		"properties.accessPolicies[].applicationI", "properties.vaultUr", "properties.enableSoftDelet", "properties.sku.nam",
-		"properties.accessPolicies[].tenantI", "properties.publicNetworkAcces", "properties.accessPolicie",
+		"properties.accessPolicies[].tenantI", "properties.publicNetworkAcces", "properties.accessPolicie", "properties.createMod",
 		"properties.networkAcls.ipRules[].valu", "properties.enableRbacAuthorization", "properties.tenantId",
 	} {
 		if !strings.Contains(joined, `"`+typo+`"`) {
@@ -830,7 +850,7 @@ func TestResolveRulePaths(t *testing.T) {
 		}
 	}
 	// The ipRules typo is reported for both Equivalent and ListKeys.
-	if len(got) != 11 {
-		t.Errorf("Resolve = %v, want 11 errors", got)
+	if len(got) != 12 {
+		t.Errorf("Resolve = %v, want 12 errors", got)
 	}
 }

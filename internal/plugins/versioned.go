@@ -85,6 +85,7 @@ func mergeRules(base, add Rules) (Rules, error) {
 		RemotePaths:   appendNew(base.RemotePaths, add.RemotePaths),
 		PutDefaults:   concat(base.PutDefaults, add.PutDefaults),
 		KeepRemote:    appendNew(base.KeepRemote, add.KeepRemote),
+		CreateOnly:    appendNew(base.CreateOnly, add.CreateOnly),
 		Strip:         concat(base.Strip, add.Strip),
 		BeforePut:     chainBeforePut(base.BeforePut, add.BeforePut),
 	}
