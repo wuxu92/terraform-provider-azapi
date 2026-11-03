@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Azure/terraform-provider-azapi/internal/azure"
 	"github.com/Azure/terraform-provider-azapi/internal/plugins"
 	"github.com/Azure/terraform-provider-azapi/internal/plugins/services/authorization"
 	"github.com/Azure/terraform-provider-azapi/utils"
@@ -41,7 +42,11 @@ func TestRoleAssignmentValidate(t *testing.T) {
 			"conditionVersion": "2.0",
 		}
 	}
-	if findings := p.Validate(assignment(valid())); len(findings) != 0 {
+	def, err := azure.GetResourceDefinition("Microsoft.Authorization/roleAssignments", "2022-04-01")
+	if err != nil || def == nil {
+		t.Fatalf("loading definition: %v", err)
+	}
+	if findings := p.Validate(assignment(valid()), def); len(findings) != 0 {
 		t.Fatalf("valid assignment: unexpected findings %v", findings)
 	}
 	for _, id := range []string{
@@ -50,7 +55,7 @@ func TestRoleAssignmentValidate(t *testing.T) {
 	} {
 		properties := valid()
 		properties["roleDefinitionId"] = id
-		if findings := p.Validate(assignment(properties)); len(findings) != 0 {
+		if findings := p.Validate(assignment(properties), def); len(findings) != 0 {
 			t.Errorf("role definition %s: unexpected findings %v", id, findings)
 		}
 	}
@@ -74,7 +79,7 @@ func TestRoleAssignmentValidate(t *testing.T) {
 	for _, c := range cases {
 		doc := assignment(valid())
 		c.mutate(doc)
-		findings := p.Validate(doc)
+		findings := p.Validate(doc, def)
 		if len(findings) != 1 || findings[0].Path != c.wantPath {
 			t.Errorf("%s: findings = %v, want one at %s", c.name, findings, c.wantPath)
 		}

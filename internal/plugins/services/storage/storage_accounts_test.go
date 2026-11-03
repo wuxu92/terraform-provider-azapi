@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/Azure/terraform-provider-azapi/internal/azure"
 	"github.com/Azure/terraform-provider-azapi/internal/plugins"
 	"github.com/Azure/terraform-provider-azapi/internal/plugins/services/storage"
 	"github.com/Azure/terraform-provider-azapi/utils"
@@ -39,7 +40,11 @@ func TestStorageAccountValidate(t *testing.T) {
 			"networkAcls": map[string]any{"ipRules": []any{map[string]any{"value": ip}}},
 		})
 	}
-	if f := p.Validate(withIP("203.0.113.0/24")); len(f) != 0 {
+	def, err := azure.GetResourceDefinition("Microsoft.Storage/storageAccounts", "2025-06-01")
+	if err != nil || def == nil {
+		t.Fatalf("loading definition: %v", err)
+	}
+	if f := p.Validate(withIP("203.0.113.0/24"), def); len(f) != 0 {
 		t.Fatalf("valid: unexpected findings %v", f)
 	}
 	cases := []struct {
@@ -59,9 +64,13 @@ func TestStorageAccountValidate(t *testing.T) {
 		{"identity not a user-assigned identity", account("StorageV2", "Standard_LRS", map[string]any{
 			"encryption": map[string]any{"identity": map[string]any{"userAssignedIdentity": subnetID}},
 		}), "properties.encryption.identity.userAssignedIdentity"},
+		{"unknown sku", account("StorageV2", "Standard_XRS", map[string]any{}), "sku.name"},
+		{"unknown bypass token", account("StorageV2", "Standard_LRS", map[string]any{
+			"networkAcls": map[string]any{"bypass": "AzureServices, Everything"},
+		}), "properties.networkAcls.bypass"},
 	}
 	for _, c := range cases {
-		f := p.Validate(c.doc)
+		f := p.Validate(c.doc, def)
 		if len(f) != 1 || f[0].Path != c.wantPath {
 			t.Errorf("%s: findings = %v, want one at %s", c.name, f, c.wantPath)
 		}
@@ -228,6 +237,38 @@ func TestStorageAccountPreparePut(t *testing.T) {
 		p.PreparePut(&plugins.Put{Body: c.body, Remote: c.remote})
 		if !reflect.DeepEqual(c.body, c.want) {
 			t.Errorf("%s: body = %v, want %v", c.name, c.body, c.want)
+		}
+	}
+}
+
+// TestStorageAccountAccessTier checks that a request for a kind with an access
+// tier always carries one, which the API requires.
+func TestStorageAccountAccessTier(t *testing.T) {
+	p := accountPlugin(t)
+	tier := func(body map[string]any) any {
+		v, _ := plugins.Value(body, "properties.accessTier")
+		return v
+	}
+	cool := account("StorageV2", "Standard_LRS", map[string]any{"accessTier": "Cool"})
+	cases := []struct {
+		name   string
+		body   map[string]any
+		remote map[string]any
+		want   any
+	}{
+		{"StorageV2 create", account("StorageV2", "Standard_LRS", map[string]any{}), nil, "Hot"},
+		{"BlobStorage create", account("BlobStorage", "Standard_LRS", map[string]any{}), nil, "Hot"},
+		{"FileStorage create without properties", map[string]any{"kind": "FileStorage", "sku": map[string]any{"name": "Premium_LRS"}}, nil, "Hot"},
+		{"BlockBlobStorage has no tier", account("BlockBlobStorage", "Premium_LRS", map[string]any{}), nil, nil},
+		{"Storage has no tier", account("Storage", "Standard_LRS", map[string]any{}), nil, nil},
+		{"configured tier wins", account("StorageV2", "Standard_LRS", map[string]any{"accessTier": "Cold"}), cool, "Cold"},
+		{"update keeps the current tier", account("StorageV2", "Standard_LRS", map[string]any{}), cool, "Cool"},
+		{"upgrade from Storage gets the default", account("StorageV2", "Standard_LRS", map[string]any{}), account("Storage", "Standard_LRS", map[string]any{}), "Hot"},
+	}
+	for _, c := range cases {
+		p.PreparePut(&plugins.Put{Body: c.body, Remote: c.remote})
+		if got := tier(c.body); got != c.want {
+			t.Errorf("%s: accessTier = %v, want %v", c.name, got, c.want)
 		}
 	}
 }

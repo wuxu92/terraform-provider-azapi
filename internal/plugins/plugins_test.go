@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/Azure/terraform-provider-azapi/internal/azure"
+	aztypes "github.com/Azure/terraform-provider-azapi/internal/azure/types"
 	"github.com/Azure/terraform-provider-azapi/internal/plugins"
 )
 
@@ -99,6 +100,9 @@ func TestNewRegistryRejects(t *testing.T) {
 		}}),
 		"default without value": withRules(plugins.Rules{Defaults: map[string]any{"properties.a": nil}}),
 		"array in KeepRemote":   withRules(plugins.Rules{KeepRemote: []string{"properties.items[].a"}}),
+		"KnownValues inside Any": withRules(plugins.Rules{Validate: map[string][]plugins.Check{
+			"properties.a": {plugins.Any(plugins.UUID, plugins.KnownValues())},
+		}}),
 		"versioned rules before the plugin range": versioned(plugins.Rules{}, plugins.VersionedRules{
 			Versions: plugins.From("2019-01-01"), Rules: plugins.Rules{ForceNew: []string{"properties.a"}},
 		}),
@@ -114,6 +118,9 @@ func TestNewRegistryRejects(t *testing.T) {
 		}),
 		"transitions of one path in two rule sets": versioned(plugins.Rules{Transitions: transition}, plugins.VersionedRules{
 			Versions: plugins.From("2024-01-01"), Rules: plugins.Rules{Transitions: transition},
+		}),
+		"unsupported in two rule sets": versioned(plugins.Rules{Unsupported: "m"}, plugins.VersionedRules{
+			Versions: plugins.From("2024-01-01"), Rules: plugins.Rules{Unsupported: "m"},
 		}),
 		"versioned plugin overlapping another plugin": {
 			{Type: "Microsoft.Test/things", Versions: plugins.VersionRange{From: "2018-01-01", Until: "2021-01-01"}},
@@ -177,7 +184,7 @@ func TestVersionedRules(t *testing.T) {
 			continue
 		}
 		var got []string
-		for _, f := range p.Validate(planned) {
+		for _, f := range p.Validate(planned, nil) {
 			got = append(got, f.Path+": "+f.Message)
 		}
 		if len(got) != len(c.want) {
@@ -254,6 +261,7 @@ func TestVersionedRulesRunFunctionsInOrder(t *testing.T) {
 // handles it.
 func TestVersionedRulesKeepEveryRule(t *testing.T) {
 	full := plugins.Rules{
+		Unsupported:   "is not supported",
 		Validate:      map[string][]plugins.Check{"properties.a": {plugins.UUID}},
 		Deprecated:    map[string]string{"properties.b": "is deprecated"},
 		Defaults:      map[string]any{"properties.c": true},
@@ -263,7 +271,7 @@ func TestVersionedRulesKeepEveryRule(t *testing.T) {
 		Retired:       []plugins.Retirement{{Path: "properties.g", Values: []string{"old"}, Message: "m"}},
 		CustomizeDiff: func(plugins.Diff) plugins.DiffResult { return plugins.DiffResult{} },
 		RemotePaths:   []string{"properties.h"},
-		PutDefaults:   map[string]any{"properties.i": "x"},
+		PutDefaults:   []plugins.PutDefault{{Path: "properties.i", Value: "x"}},
 		KeepRemote:    []string{"properties.j"},
 		Strip:         []plugins.StripRule{{Path: "properties.k", When: plugins.Present("properties.k")}},
 		BeforePut:     func(*plugins.Put) {},
@@ -323,7 +331,7 @@ func TestValidate(t *testing.T) {
 		severity plugins.Severity
 	}
 	var got []finding
-	for _, f := range p.Validate(doc) {
+	for _, f := range p.Validate(doc, nil) {
 		got = append(got, finding{f.Path, f.Severity})
 	}
 	want := []finding{
@@ -337,8 +345,61 @@ func TestValidate(t *testing.T) {
 		t.Errorf("findings = %v, want %v", got, want)
 	}
 
-	if findings := p.Validate(map[string]any{"name": plugins.Unknown, "properties": plugins.Unknown}); len(findings) != 0 {
+	if findings := p.Validate(map[string]any{"name": plugins.Unknown, "properties": plugins.Unknown}, nil); len(findings) != 0 {
 		t.Errorf("unknown values produced findings: %v", findings)
+	}
+}
+
+func TestKnownValues(t *testing.T) {
+	definition := func(version string) *aztypes.ResourceType {
+		def, err := azure.GetResourceDefinition("Microsoft.Storage/storageAccounts", version)
+		if err != nil || def == nil {
+			t.Fatalf("loading definition %s: %v", version, err)
+		}
+		return def
+	}
+	p := mustRegistry(t, plugins.Plugin{
+		Type:     "Microsoft.Storage/storageAccounts",
+		Versions: plugins.From("2023-05-01"),
+		Rules: plugins.Rules{Validate: map[string][]plugins.Check{
+			"sku.name":                       {plugins.KnownValues()},
+			"properties.publicNetworkAccess": {plugins.KnownValues("Preview")},
+			"properties.networkAcls.bypass":  {plugins.DelimitedKnownValues(",")},
+		}},
+	}).Lookup("Microsoft.Storage/storageAccounts", "2025-06-01")
+	doc := func(sku, access, bypass string) map[string]any {
+		return map[string]any{
+			"sku": map[string]any{"name": sku},
+			"properties": map[string]any{
+				"publicNetworkAccess": access,
+				"networkAcls":         map[string]any{"bypass": bypass},
+			},
+		}
+	}
+	cases := []struct {
+		name    string
+		version string
+		doc     map[string]any
+		want    []string // finding paths
+	}{
+		{"known values in any case", "2025-06-01", doc("standard_lrs", "disabled", "Logging, metrics"), nil},
+		{"value of a later version", "2023-05-01", doc("StandardV2_LRS", "Enabled", "None"), []string{"sku.name"}},
+		{"value of this version", "2025-06-01", doc("StandardV2_LRS", "Enabled", "None"), nil},
+		{"extra value", "2023-05-01", doc("Standard_LRS", "Preview", "None"), nil},
+		{"unknown values", "2025-06-01", doc("Standard_XRS", "Sometimes", "Logging, Everything"),
+			[]string{"properties.networkAcls.bypass", "properties.publicNetworkAccess", "sku.name"}},
+	}
+	for _, c := range cases {
+		var got []string
+		for _, f := range p.Validate(c.doc, definition(c.version)) {
+			got = append(got, f.Path)
+		}
+		if !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: findings at %v, want %v", c.name, got, c.want)
+		}
+	}
+	if findings := p.Validate(doc("Standard_XRS", "Sometimes", "Everything"), nil); len(findings) != 0 {
+		t.Errorf("without a definition: findings %v, want none", findings)
 	}
 }
 
@@ -621,23 +682,36 @@ func TestPlanDiffRetired(t *testing.T) {
 
 func TestPreparePut(t *testing.T) {
 	p := testPlugin(t, plugins.Rules{
-		KeepRemote:  []string{"properties.policies", "properties.encryption.infra"},
-		PutDefaults: map[string]any{"properties.policies": []any{}},
+		KeepRemote: []string{"properties.encryption.infra"},
+		PutDefaults: []plugins.PutDefault{
+			{Path: "properties.policies", Value: []any{}},
+			{Path: "properties.tier", Value: "Hot", When: plugins.OneOf("kind", "StorageV2")},
+		},
 		Strip: []plugins.StripRule{
 			{Path: "properties.multichannel", When: plugins.Not(plugins.HasPrefix("sku.name", "Premium_"))},
 		},
 	})
-	remote := props(map[string]any{"policies": []any{"p1"}, "encryption": map[string]any{"infra": true}})
+	remote := props(map[string]any{"policies": []any{"p1"}, "encryption": map[string]any{"infra": true}, "tier": "Cool"})
+	withKind := func(kind string, properties map[string]any) map[string]any {
+		return map[string]any{"kind": kind, "properties": properties}
+	}
 	cases := []struct {
 		name         string
 		body, remote map[string]any
 		want         map[string]any
 	}{
 		{"create gets defaults and missing objects", map[string]any{}, nil, props(map[string]any{"policies": []any{}})},
-		{"update keeps remote", props(map[string]any{}), remote, props(map[string]any{"policies": []any{"p1"}})},
+		{"update sends the remote value", props(map[string]any{}), remote, props(map[string]any{"policies": []any{"p1"}})},
+		{"update without a remote value sends the default", props(map[string]any{}), props(map[string]any{}), props(map[string]any{"policies": []any{}})},
 		{"configured value wins", props(map[string]any{"policies": []any{"p2"}}), remote, props(map[string]any{"policies": []any{"p2"}})},
 		{"remote kept inside a sent parent", props(map[string]any{"policies": []any{}, "encryption": map[string]any{"key": "k"}}), remote,
 			props(map[string]any{"policies": []any{}, "encryption": map[string]any{"key": "k", "infra": true}})},
+		{"conditional default on create", withKind("StorageV2", map[string]any{}), nil,
+			withKind("StorageV2", map[string]any{"policies": []any{}, "tier": "Hot"})},
+		{"conditional default when the condition fails", withKind("Storage", map[string]any{}), nil,
+			withKind("Storage", map[string]any{"policies": []any{}})},
+		{"conditional default keeps the remote value on update", withKind("StorageV2", map[string]any{}), remote,
+			withKind("StorageV2", map[string]any{"policies": []any{"p1"}, "tier": "Cool"})},
 		{"strip", map[string]any{"sku": map[string]any{"name": "Standard_LRS"}, "properties": map[string]any{"policies": []any{}, "multichannel": map[string]any{}}}, nil,
 			map[string]any{"sku": map[string]any{"name": "Standard_LRS"}, "properties": map[string]any{"policies": []any{}}}},
 		{"no strip", map[string]any{"sku": map[string]any{"name": "Premium_LRS"}, "properties": map[string]any{"policies": []any{}, "multichannel": map[string]any{}}}, nil,
@@ -650,10 +724,18 @@ func TestPreparePut(t *testing.T) {
 		}
 	}
 
-	// Strip conditions fall back to remote values, so the update must read them.
-	strip := testPlugin(t, plugins.Rules{Strip: []plugins.StripRule{{Path: "properties.a", When: plugins.Equal("properties.b", true)}}})
-	if !strip.PutNeedsRemote() || testPlugin(t, plugins.Rules{PutDefaults: map[string]any{"properties.a": 1}}).PutNeedsRemote() {
-		t.Error("PutNeedsRemote must hold exactly for KeepRemote, Strip and BeforePut")
+	// PutDefaults and Strip conditions read remote values, so the update must
+	// fetch them.
+	for name, rules := range map[string]plugins.Rules{
+		"put default": {PutDefaults: []plugins.PutDefault{{Path: "properties.a", Value: 1}}},
+		"strip":       {Strip: []plugins.StripRule{{Path: "properties.a", When: plugins.Equal("properties.b", true)}}},
+	} {
+		if !testPlugin(t, rules).PutNeedsRemote() {
+			t.Errorf("%s: PutNeedsRemote = false, want true", name)
+		}
+	}
+	if testPlugin(t, plugins.Rules{ForceNew: []string{"properties.a"}}).PutNeedsRemote() {
+		t.Error("ForceNew alone: PutNeedsRemote = true, want false")
 	}
 }
 
@@ -705,6 +787,7 @@ func TestResolveRulePaths(t *testing.T) {
 		Rules: plugins.Rules{
 			Validate: map[string][]plugins.Check{
 				"properties.accessPolicies": {plugins.UniqueBy("objectId", "applicationI")},
+				"properties.tenantId":       {plugins.KnownValues()},
 			},
 			Deprecated: map[string]string{"properties.vaultUr": "m"},
 			Defaults: map[string]any{
@@ -740,14 +823,14 @@ func TestResolveRulePaths(t *testing.T) {
 	for _, typo := range []string{
 		"properties.accessPolicies[].applicationI", "properties.vaultUr", "properties.enableSoftDelet", "properties.sku.nam",
 		"properties.accessPolicies[].tenantI", "properties.publicNetworkAcces", "properties.accessPolicie",
-		"properties.networkAcls.ipRules[].valu", "properties.enableRbacAuthorization",
+		"properties.networkAcls.ipRules[].valu", "properties.enableRbacAuthorization", "properties.tenantId",
 	} {
 		if !strings.Contains(joined, `"`+typo+`"`) {
 			t.Errorf("Resolve did not report %q: %v", typo, got)
 		}
 	}
 	// The ipRules typo is reported for both Equivalent and ListKeys.
-	if len(got) != 10 {
-		t.Errorf("Resolve = %v, want 10 errors", got)
+	if len(got) != 11 {
+		t.Errorf("Resolve = %v, want 11 errors", got)
 	}
 }

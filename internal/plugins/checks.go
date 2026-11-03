@@ -372,6 +372,47 @@ func (d delimitedOneOfIgnoreCase) acceptsLiteral(s string) bool {
 	return true
 }
 
+// KnownValues accepts strings equal, ignoring case, to one of the values the
+// API definition of the configured version declares at the path, or to one of
+// extra. Most Azure enums are extensible, so schema validation accepts any
+// string for them; KnownValues limits such a property to its known values.
+// Use extra for values the API accepts although some versions' definitions
+// omit them. KnownValues must be a direct check of a Validate path, not inside
+// All or Any, and is skipped when the definition is not available.
+func KnownValues(extra ...string) Check {
+	return knownValues{extra: extra}
+}
+
+// DelimitedKnownValues is KnownValues for strings of sep-separated tokens,
+// e.g. "Logging, Metrics": every token must be known.
+func DelimitedKnownValues(sep string, extra ...string) Check {
+	return knownValues{sep: sep, extra: extra}
+}
+
+type knownValues struct {
+	sep   string
+	extra []string
+}
+
+// Check accepts every value: Validate checks with bind instead, which knows
+// the declared values.
+func (k knownValues) Check(any) error { return nil }
+
+// bind returns the check for the declared values plus the extra values the
+// declaration lacks.
+func (k knownValues) bind(declared []string) Check {
+	values := oneOfIgnoreCase(declared[:len(declared):len(declared)])
+	for _, extra := range k.extra {
+		if !values.acceptsLiteral(extra) {
+			values = append(values, extra)
+		}
+	}
+	if k.sep == "" {
+		return values
+	}
+	return delimitedOneOfIgnoreCase{sep: k.sep, values: values}
+}
+
 // MinItems accepts lists of at least n items.
 func MinItems(n int) Check {
 	return listCheck(func(list []any) error {
@@ -486,28 +527,54 @@ func (u uniqueBy) relativePaths() []string { return u.keys }
 
 // All accepts values passing every check, returning the first error.
 func All(checks ...Check) Check {
-	return CheckFunc(func(v any) error {
-		for _, check := range checks {
-			if err := check.Check(v); err != nil {
-				return err
-			}
+	return allChecks(checks)
+}
+
+type allChecks []Check
+
+func (a allChecks) Check(v any) error {
+	for _, check := range a {
+		if err := check.Check(v); err != nil {
+			return err
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
 // Any accepts values passing at least one check; otherwise it returns the
 // last check's error.
 func Any(checks ...Check) Check {
-	return CheckFunc(func(v any) error {
-		var err error
-		for _, check := range checks {
-			if err = check.Check(v); err == nil {
-				return nil
-			}
+	return anyChecks(checks)
+}
+
+type anyChecks []Check
+
+func (a anyChecks) Check(v any) error {
+	var err error
+	for _, check := range a {
+		if err = check.Check(v); err == nil {
+			return nil
 		}
-		return err
-	})
+	}
+	return err
+}
+
+// nestsKnownValues reports whether c combines a KnownValues check, which only
+// works as a direct check of a Validate path.
+func nestsKnownValues(c Check) bool {
+	var children []Check
+	switch c := c.(type) {
+	case allChecks:
+		children = c
+	case anyChecks:
+		children = c
+	}
+	for _, child := range children {
+		if _, ok := child.(knownValues); ok || nestsKnownValues(child) {
+			return true
+		}
+	}
+	return false
 }
 
 func asString(v any) (string, error) {

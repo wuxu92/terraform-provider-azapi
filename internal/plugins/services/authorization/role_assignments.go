@@ -23,8 +23,8 @@ import (
 //     condition (AzureRM: "`condition_version` should not be set without
 //     `condition`").
 //   - description and condition cannot be empty.
-//   - principalType is one of the values bicep declares; the bicep union is
-//     open, so schema validation accepts any string.
+//   - principalType is one of the values the API version's definition declares;
+//     the bicep union is open, so schema validation accepts any string.
 //   - Reading an assignment whose delegated managed identity lives in another
 //     tenant returns 404 unless the request names that tenant, which is why the
 //     typed resource drops delegatedManagedIdentityResourceId. Here it is a
@@ -50,8 +50,7 @@ func RoleAssignments() plugins.Plugin {
 				"name":                        {plugins.UUID},
 				"properties.principalId":      {plugins.UUID},
 				"properties.roleDefinitionId": {plugins.ResourceID("Microsoft.Authorization/roleDefinitions")},
-				"properties.principalType": {plugins.OneOfIgnoreCase(
-					"User", "Group", "ServicePrincipal", "ForeignGroup", "Device", "AgentUser", "AgentServicePrincipal")},
+				"properties.principalType":    {plugins.KnownValues()},
 				"properties.description":      {plugins.StringNotMatch(`^$`, "must not be empty")},
 				"properties.condition":        {plugins.StringNotMatch(`^$`, "must not be empty")},
 				"properties.conditionVersion": {plugins.OneOfIgnoreCase("2.0")},

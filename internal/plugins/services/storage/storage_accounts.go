@@ -15,6 +15,7 @@ import (
 // immutability_policy.state, the create-time checks for nfsv3_enabled,
 // infrastructure_encryption_enabled, large_file_share_enabled, the queue/table
 // encryption key types, customer_managed_key and azure_files_authentication,
+// the access_tier sent as Hot on create and as the current tier on update,
 // the update that resends requireInfrastructureEncryption, the sas_policy that
 // cannot be removed, the TLS versions AzureRM no longer accepts, and the
 // case-insensitive bypass comparison of its read) and the azapi typed storage
@@ -29,10 +30,15 @@ import (
 // place and accepted Disabled on create, although the API spec says they
 // cannot be disabled once enabled.
 //
+// The properties AzureRM limits to the SDK's enum values are limited to the
+// values the API version's definition declares.
+//
 // The rules have not been confirmed against the live API, so the plugin is
 // advisory: its findings are warnings. Its replacements, which follow
 // AzureRM's ForceNew attributes and CustomizeDiff, are planned.
 func StorageAccounts() plugins.Plugin {
+	// Only these kinds have an access tier, and the API requires it for them.
+	hasAccessTier := plugins.OneOf("kind", "BlobStorage", "FileStorage", "StorageV2")
 	return plugins.Plugin{
 		Type:     "Microsoft.Storage/storageAccounts",
 		Versions: plugins.From("2023-05-01"),
@@ -48,6 +54,20 @@ func StorageAccounts() plugins.Plugin {
 				},
 				"properties.encryption.keyvaultproperties.keyvaulturi":                                  {plugins.URL("https")},
 				"properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainGuid": {plugins.UUID},
+				"kind":                                         {plugins.KnownValues()},
+				"sku.name":                                     {plugins.KnownValues()},
+				"properties.allowedCopyScope":                  {plugins.KnownValues()},
+				"properties.dnsEndpointType":                   {plugins.KnownValues()},
+				"properties.minimumTlsVersion":                 {plugins.KnownValues()},
+				"properties.networkAcls.bypass":                {plugins.DelimitedKnownValues(",")},
+				"properties.publicNetworkAccess":               {plugins.KnownValues()},
+				"properties.routingPreference.routingChoice":   {plugins.KnownValues()},
+				"properties.sasPolicy.expirationAction":        {plugins.KnownValues()},
+				"properties.encryption.services.queue.keyType": {plugins.KnownValues()},
+				"properties.encryption.services.table.keyType": {plugins.KnownValues()},
+				"properties.immutableStorageWithVersioning.immutabilityPolicy.state":       {plugins.KnownValues()},
+				"properties.azureFilesIdentityBasedAuthentication.defaultSharePermission":  {plugins.KnownValues()},
+				"properties.azureFilesIdentityBasedAuthentication.directoryServiceOptions": {plugins.KnownValues()},
 			},
 			// The values Azure uses when the property is omitted (AzureRM's schema
 			// defaults). Conditions read them, and ForceNew compares with them
@@ -74,7 +94,7 @@ func StorageAccounts() plugins.Plugin {
 				{
 					Path:    "properties.accessTier",
 					When:    plugins.Present("properties.accessTier"),
-					Then:    plugins.OneOf("kind", "BlobStorage", "FileStorage", "StorageV2"),
+					Then:    hasAccessTier,
 					Message: "cannot be set when `kind` is \"{kind}\": it is only available for kinds [BlobStorage, FileStorage, StorageV2]",
 				},
 				{
@@ -197,6 +217,10 @@ func StorageAccounts() plugins.Plugin {
 				Message: "Azure Storage no longer supports TLS 1.0 and 1.1; use TLS1_2",
 			}},
 			CustomizeDiff: checkAccountSkuChange,
+			// The API rejects a request without accessTier for the kinds that
+			// have one. As AzureRM does, a new account gets Hot and an update
+			// resends the account's current tier.
+			PutDefaults: []plugins.PutDefault{{Path: "properties.accessTier", Value: "Hot", When: hasAccessTier}},
 			// An update that sends the encryption object must resend
 			// requireInfrastructureEncryption, or the API rejects it.
 			KeepRemote: []string{"properties.encryption.requireInfrastructureEncryption"},

@@ -17,9 +17,10 @@ type literalCheck interface {
 // Resolve reports the rules of p that do not hold against def, the bicep
 // definition of one API version: a path def does not declare, a literal check
 // (OneOfIgnoreCase, DelimitedOneOfIgnoreCase) that rejects a value def
-// declares, or a Defaults value def does not accept. Paths cover every rule
-// field, including the paths conditions, message placeholders, UniqueBy keys
-// and ListKeys read; ForEach-relative paths resolve under the array.
+// declares, a KnownValues path where def declares no values, or a Defaults
+// value def does not accept. Paths cover every rule field, including the paths
+// conditions, message placeholders, UniqueBy keys and ListKeys read;
+// ForEach-relative paths resolve under the array.
 func (p *Plugin) Resolve(def *aztypes.ResourceType) []error {
 	var errs []error
 	leavesOf := func(raw string) []aztypes.TypeBase {
@@ -37,17 +38,19 @@ func (p *Plugin) Resolve(def *aztypes.ResourceType) []error {
 		}
 	}
 	for _, rule := range p.validate {
+		declared := declaredValues(def, rule.path)
+		if rule.known && len(declared) == 0 {
+			errs = append(errs, fmt.Errorf("validate path %q uses KnownValues, but %s declares no values there", rule.raw, def.Name))
+		}
 		for _, check := range rule.checks {
 			lc, ok := check.(literalCheck)
 			if !ok {
 				continue
 			}
 			var rejected []string
-			for _, leaf := range leavesOf(rule.raw) {
-				for _, literal := range literals(leaf) {
-					if !lc.acceptsLiteral(literal) {
-						rejected = append(rejected, literal)
-					}
+			for _, literal := range declared {
+				if !lc.acceptsLiteral(literal) {
+					rejected = append(rejected, literal)
 				}
 			}
 			if len(rejected) != 0 {
@@ -167,6 +170,15 @@ func literals(t aztypes.TypeBase) []string {
 		if literal, ok := variant.(*aztypes.StringLiteralType); ok {
 			out = append(out, literal.Value)
 		}
+	}
+	return out
+}
+
+// declaredValues returns the string literals def declares at p.
+func declaredValues(def aztypes.TypeBase, p path) []string {
+	var out []string
+	for _, leaf := range resolve(def, p) {
+		out = append(out, literals(leaf)...)
 	}
 	return out
 }
