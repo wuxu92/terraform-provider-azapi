@@ -8,8 +8,8 @@ description: |-
 
 Resource plugins attach curated knowledge about specific Azure resource types to `azapi_resource`. With plugins enabled, `azapi_resource` keeps its schema and its `body` attribute unchanged, and additionally:
 
-- validates `name` and `body` values the embedded API definitions do not constrain, such as name formats, number ranges, closed value sets, UUIDs and resource IDs,
-- rejects at plan time changes and property combinations the API refuses,
+- validates `name` and `body` values the embedded API definitions do not constrain, such as name formats, number ranges, UUIDs, resource IDs, and enum values: most Azure enums accept values added later, so the definitions accept any string for them; a plugin limits such a property to the values its API version defines, ignoring case,
+- rejects at plan time changes and property combinations the API refuses, and resource types `azapi_resource` cannot manage,
 - plans replacement when the API cannot change a value in place,
 - warns about settings that have no effect, retired values and changes Azure does not apply,
 - adjusts the request body where the API requires it,
@@ -42,7 +42,7 @@ Validation:
 - `name`: a UUID.
 - `properties.principalId`: a UUID.
 - `properties.roleDefinitionId`: the resource ID of a role definition.
-- `properties.principalType`: `User`, `Group`, `ServicePrincipal`, `ForeignGroup`, `Device`, `AgentUser` or `AgentServicePrincipal`.
+- `properties.principalType`: a value the API version defines (`User`, `Group`, `ServicePrincipal`, `ForeignGroup`; `Device` from 2020-10-01-preview; `AgentUser` and `AgentServicePrincipal` from 2022-04-01).
 - `properties.description` and `properties.condition`: not empty.
 - `properties.conditionVersion`: `2.0`.
 
@@ -70,12 +70,11 @@ Validation:
 - `name`: 3-24 characters; starts with a letter, ends with a letter or digit, and contains only letters, digits and non-consecutive hyphens.
 - `properties.softDeleteRetentionInDays`: a whole number from 7 to 90.
 - `properties.enablePurgeProtection`: only `true` is accepted. Omit the property to leave purge protection disabled.
-- `properties.sku.family`: `A`.
-- `properties.networkAcls.defaultAction`: `Allow` or `Deny`. `properties.networkAcls.bypass`: `AzureServices` or `None`.
+- `properties.sku.family`, `properties.networkAcls.defaultAction` and `properties.networkAcls.bypass`: a value the API version defines.
 - `properties.networkAcls.ipRules[*].value`: an IPv4 address or IPv4 CIDR block.
 - `properties.networkAcls.virtualNetworkRules[*].id`: a subnet resource ID.
 - `properties.accessPolicies`: at most 1024 entries. `properties.accessPolicies[*].objectId`: a UUID.
-- `properties.accessPolicies[*].permissions.keys`, `.secrets`, `.certificates` and `.storage`: valid Key Vault permissions, compared case-insensitively.
+- `properties.accessPolicies[*].permissions.keys`, `.secrets`, `.certificates` and `.storage`: Key Vault permissions the API version defines, compared case-insensitively. `all` and the key permissions `release`, `rotate`, `getrotationpolicy` and `setrotationpolicy` are accepted in every version, although some versions do not define them.
 
 Plan-time checks:
 
@@ -92,6 +91,59 @@ Drift:
 - Access policy permission lists (`keys`, `secrets`, `certificates`, `storage`) are compared as sets, ignoring order and case.
 - An IP rule `203.0.113.4` matches `203.0.113.4/32`, and IP rules and virtual network rules match by value and ID regardless of order, unless `list_unique_id_property` says otherwise.
 
+Soft delete:
+
+The plugin does not purge or recover vaults. Destroying a vault leaves it soft-deleted for `properties.softDeleteRetentionInDays`, and its name cannot be reused until it is purged. To purge it on destroy, add an `azapi_resource_action` that runs the `purge` action when it is destroyed, and make the vault depend on it, so Terraform destroys the vault first:
+
+```hcl
+resource "azapi_resource_action" "purge_vault" {
+  type             = "Microsoft.KeyVault/locations/deletedVaults@2023-07-01"
+  resource_id      = "/subscriptions/${local.subscription_id}/providers/Microsoft.KeyVault/locations/${local.location}/deletedVaults/${local.vault_name}"
+  action           = "purge"
+  method           = "POST"
+  when             = "destroy"
+  ignore_not_found = true
+}
+
+resource "azapi_resource" "vault" {
+  type      = "Microsoft.KeyVault/vaults@2023-07-01"
+  parent_id = local.resource_group_id
+  name      = local.vault_name
+  location  = local.location
+  # body = ...
+
+  depends_on = [azapi_resource_action.purge_vault]
+}
+```
+
+Build `resource_id` from the same values the vault uses, not from `azapi_resource.vault` attributes, which would create a dependency cycle. The purge runs only when the action resource is destroyed, not when the vault alone is replaced. Azure rejects the purge of a vault with purge protection enabled, so don't use this for those vaults.
+
+### Microsoft.KeyVault/vaults/accessPolicies (API versions 2016-10-01 and later, enforced)
+
+Plan-time checks:
+
+- The plan fails for every `azapi_resource` of this type. The API has only a PUT for access policies, no GET or DELETE, so `azapi_resource` would retry reading them after the PUT until the create timeout. Set the access policies in `properties.accessPolicies` of the `Microsoft.KeyVault/vaults` resource instead. The list replaces the vault's access policies, so include every policy the vault should have:
+
+```hcl
+resource "azapi_resource" "vault" {
+  type      = "Microsoft.KeyVault/vaults@2023-07-01"
+  parent_id = azapi_resource.resource_group.id
+  name      = "kv-example-01"
+  location  = "westus2"
+  body = {
+    properties = {
+      tenantId = data.azapi_client_config.current.tenant_id
+      sku      = { family = "A", name = "standard" }
+      accessPolicies = [{
+        tenantId    = data.azapi_client_config.current.tenant_id
+        objectId    = data.azapi_client_config.current.object_id
+        permissions = { secrets = ["Get", "List"] }
+      }]
+    }
+  }
+}
+```
+
 ### Microsoft.Storage/storageAccounts (API versions 2023-05-01 and later, advisory)
 
 Validation:
@@ -100,6 +152,7 @@ Validation:
 - `properties.networkAcls.virtualNetworkRules[*].id`: a subnet resource ID. `properties.networkAcls.resourceAccessRules[*].resourceId`: a resource ID; `.tenantId`: a UUID.
 - `properties.encryption.identity.userAssignedIdentity`: a user-assigned identity resource ID. `properties.encryption.keyvaultproperties.keyvaulturi`: an `https` URL.
 - `properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainGuid`: a UUID.
+- `kind`, `sku.name`, `properties.allowedCopyScope`, `properties.dnsEndpointType`, `properties.minimumTlsVersion`, `properties.publicNetworkAccess`, `properties.routingPreference.routingChoice`, `properties.sasPolicy.expirationAction`, the queue and table `keyType`, `properties.immutableStorageWithVersioning.immutabilityPolicy.state`, and `properties.azureFilesIdentityBasedAuthentication.defaultSharePermission` and `.directoryServiceOptions`: a value the API version defines, so `StandardV2_LRS` is a valid `sku.name` only in the API versions that define it. `properties.networkAcls.bypass`: a comma-separated list of the values the API version defines.
 
 Plan-time checks:
 
@@ -127,6 +180,7 @@ Replacement:
 
 Request adjustments:
 
+- The API rejects a request without `properties.accessTier` when `kind` is `BlobStorage`, `FileStorage` or `StorageV2`. When `body` omits it, the provider sends `Hot` on create and the account's current tier on update, so a tier changed outside the resource is kept.
 - An update that sends `properties.encryption` without `requireInfrastructureEncryption` resends the account's current value, which the API requires.
 
 Drift:

@@ -543,7 +543,9 @@ func (r *AzapiResource) ValidateConfig(ctx context.Context, request resource.Val
 			model := *config
 			model.Name, _ = r.nameWithDefaultNaming(config.Name)
 			if doc, ok := pluginDocument(&model, config.Body); ok {
-				addPluginFindings(&response.Diagnostics, p, p.Validate(doc))
+				azureResourceType, apiVersion, _ := utils.GetAzureResourceTypeApiVersion(resourceType)
+				def, _ := azure.GetResourceDefinition(azureResourceType, apiVersion)
+				addPluginFindings(&response.Diagnostics, p, p.Validate(doc, def))
 			}
 		}
 	}
@@ -787,6 +789,13 @@ func (r *AzapiResource) ModifyPlan(ctx context.Context, request resource.ModifyP
 	}
 
 	if p := r.resourcePlugin(plan.Type.ValueString()); p != nil {
+		// The type alone decides this, so it does not wait for a known body.
+		if p.Rules.Unsupported != "" {
+			addPluginFindings(&response.Diagnostics, p, []plugins.Finding{{Path: "type", Message: p.Rules.Unsupported}})
+			if response.Diagnostics.HasError() {
+				return
+			}
+		}
 		if planned, ok := pluginDocument(plan, plan.Body); ok {
 			d := plugins.Diff{Planned: planned}
 			if state != nil {

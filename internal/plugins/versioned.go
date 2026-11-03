@@ -1,6 +1,8 @@
 package plugins
 
 import (
+	"cmp"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -65,17 +67,23 @@ func (p Plugin) split() ([]Plugin, error) {
 
 // mergeRules returns base plus add, modifying neither. Lists are appended,
 // base first, and repeated paths are dropped; Validate checks for the same
-// path are appended. A path that base and add both set in Deprecated,
-// Defaults, Transitions, PutDefaults, Equivalent or ListKeys is an error,
-// because one rule must own it. CustomizeDiff and BeforePut run base first.
+// path are appended. Unsupported set by both, or a path that base and add both
+// set in Deprecated, Defaults, Transitions, Equivalent or ListKeys, is an
+// error, because one rule must own it. CustomizeDiff and BeforePut run base
+// first.
 func mergeRules(base, add Rules) (Rules, error) {
+	if base.Unsupported != "" && add.Unsupported != "" {
+		return Rules{}, errors.New("unsupported is set by two rule sets")
+	}
 	out := Rules{
+		Unsupported:   cmp.Or(base.Unsupported, add.Unsupported),
 		Validate:      mergeChecks(base.Validate, add.Validate),
 		ForceNew:      appendNew(base.ForceNew, add.ForceNew),
 		Requirements:  concat(base.Requirements, add.Requirements),
 		Retired:       concat(base.Retired, add.Retired),
 		CustomizeDiff: chainCustomizeDiff(base.CustomizeDiff, add.CustomizeDiff),
 		RemotePaths:   appendNew(base.RemotePaths, add.RemotePaths),
+		PutDefaults:   concat(base.PutDefaults, add.PutDefaults),
 		KeepRemote:    appendNew(base.KeepRemote, add.KeepRemote),
 		Strip:         concat(base.Strip, add.Strip),
 		BeforePut:     chainBeforePut(base.BeforePut, add.BeforePut),
@@ -88,9 +96,6 @@ func mergeRules(base, add Rules) (Rules, error) {
 		return Rules{}, err
 	}
 	if out.Transitions, err = mergeOwned("transitions", base.Transitions, add.Transitions); err != nil {
-		return Rules{}, err
-	}
-	if out.PutDefaults, err = mergeOwned("put_defaults", base.PutDefaults, add.PutDefaults); err != nil {
 		return Rules{}, err
 	}
 	if out.Equivalent, err = mergeOwned("equivalent", base.Equivalent, add.Equivalent); err != nil {

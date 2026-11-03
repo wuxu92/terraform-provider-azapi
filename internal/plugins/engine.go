@@ -3,6 +3,8 @@ package plugins
 import (
 	"errors"
 	"time"
+
+	aztypes "github.com/Azure/terraform-provider-azapi/internal/azure/types"
 )
 
 // Unknown stands in for a value Terraform does not know until apply. Checks
@@ -37,20 +39,41 @@ type Finding struct {
 }
 
 // Validate runs the Validate and Deprecated rules against an ARM request
-// document.
-func (p *Plugin) Validate(doc map[string]any) []Finding {
+// document. def is the bicep definition of the configured API version, which
+// KnownValues reads; KnownValues checks are skipped when it is nil.
+func (p *Plugin) Validate(doc map[string]any, def *aztypes.ResourceType) []Finding {
 	var out []Finding
 	for _, rule := range p.validate {
+		checks := rule.checksFor(def)
 		rule.path.visit(doc, func(at string, v any) {
 			if v == nil || IsUnknown(v) {
 				return
 			}
-			for _, check := range rule.checks {
+			for _, check := range checks {
 				if err := check.Check(v); err != nil {
 					out = append(out, Finding{Path: at, Message: err.Error(), Severity: rule.severity})
 				}
 			}
 		})
+	}
+	return out
+}
+
+// checksFor returns the checks of r with KnownValues bound to the values def
+// declares at the rule's path; without def, they are dropped.
+func (r validateRule) checksFor(def *aztypes.ResourceType) []Check {
+	if !r.known {
+		return r.checks
+	}
+	out := make([]Check, 0, len(r.checks))
+	for _, check := range r.checks {
+		if k, ok := check.(knownValues); ok {
+			if def == nil {
+				continue
+			}
+			check = k.bind(declaredValues(def, r.path))
+		}
+		out = append(out, check)
 	}
 	return out
 }
@@ -174,7 +197,7 @@ type Put struct {
 
 // PutNeedsRemote reports whether PreparePut reads Put.Remote on update.
 func (p *Plugin) PutNeedsRemote() bool {
-	return len(p.keepRemote) != 0 || len(p.strip) != 0 || p.Rules.BeforePut != nil
+	return len(p.keepRemote) != 0 || len(p.putDefaults) != 0 || len(p.strip) != 0 || p.Rules.BeforePut != nil
 }
 
 // PreparePut shapes the request body: on update KeepRemote, then PutDefaults,
@@ -191,10 +214,20 @@ func (p *Plugin) PreparePut(put *Put) {
 			}
 		}
 	}
-	for _, d := range p.putDefaults {
-		d.path.setIfAbsent(put.Body, d.value)
-	}
 	s := scope{doc: put.Body, fallback: p.fallback(put.Remote, nil)}
+	for _, d := range p.putDefaults {
+		if lookupValue(put.Body, d.path) != nil {
+			continue
+		}
+		if holds, known := d.When.holds(s); !known || !holds {
+			continue
+		}
+		v := lookupValue(put.Remote, d.path)
+		if v == nil {
+			v = d.Value
+		}
+		d.path.set(put.Body, v)
+	}
 	for _, strip := range p.strip {
 		if holds, known := strip.When.holds(s); known && holds {
 			strip.path.delete(put.Body)
@@ -203,6 +236,16 @@ func (p *Plugin) PreparePut(put *Put) {
 	if p.Rules.BeforePut != nil {
 		p.Rules.BeforePut(put)
 	}
+}
+
+// PutDefault sends a property the API requires in every request when the
+// request omits it (absent or null) and When holds for the request: the
+// remote value on update, so an existing resource keeps its setting, else
+// Value. Missing objects on the way are created. An empty When always holds.
+type PutDefault struct {
+	Path  string
+	Value any
+	When  Condition
 }
 
 // StripRule deletes Path from the request body when When holds for it.

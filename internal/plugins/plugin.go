@@ -44,7 +44,7 @@ type Plugin struct {
 	transitions []transitionRule
 	retired     []retirementRule
 	remote      []path
-	putDefaults []pathValue
+	putDefaults []putDefault
 	keepRemote  []path
 	strip       []stripRule
 	equivalent  map[string]Equivalence
@@ -58,6 +58,11 @@ type Plugin struct {
 // apply to; the catalog test enforces this. Paths inside CustomizeDiff
 // and BeforePut are not checked.
 type Rules struct {
+	// Unsupported, when set, is reported at `type` in every plan of the type:
+	// azapi_resource cannot manage it, e.g. because the API has no GET for it.
+	// The message reads as a predicate on the type and names the resource to
+	// use instead.
+	Unsupported string
 	// Validate maps a path to checks applied to every known, non-null value at
 	// that path.
 	Validate map[string][]Check
@@ -91,9 +96,9 @@ type Rules struct {
 	// from the last read for plan time, as Diff.Remote. Array markers are not
 	// allowed.
 	RemotePaths []string
-	// PutDefaults maps a path to a value sent when the request omits it;
-	// missing objects on the way are created. Array markers are not allowed.
-	PutDefaults map[string]any
+	// PutDefaults send properties the API requires in every request when the
+	// request omits them, in order. Array markers are not allowed.
+	PutDefaults []PutDefault
 	// KeepRemote lists paths an update request copies from the remote
 	// resource when the request has the parent object but omits the property.
 	// Array markers are not allowed.
@@ -116,6 +121,8 @@ type validateRule struct {
 	path     path
 	checks   []Check
 	severity Severity
+	// known is set when a check is KnownValues.
+	known bool
 }
 
 // rulePath is a path a rule reads, for the resolve gate.
@@ -124,9 +131,9 @@ type rulePath struct {
 	raw  string
 }
 
-type pathValue struct {
-	path  path
-	value any
+type putDefault struct {
+	path path
+	PutDefault
 }
 
 type stripRule struct {
@@ -168,21 +175,13 @@ func (p *Plugin) compile() error {
 		}
 		return out, nil
 	}
-	// valueRefs is flatRefs for a map from paths to values that must be set,
-	// in path order.
-	valueRefs := func(kind string, m map[string]any) ([]pathValue, error) {
-		out := make([]pathValue, 0, len(m))
-		for _, raw := range sortedKeys(m) {
-			if m[raw] == nil {
-				return nil, fmt.Errorf("%s path %q has no value", kind, raw)
-			}
-			parsed, err := ref(kind, raw, false)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, pathValue{path: parsed, value: m[raw]})
+	// conditionalRef is ref for the path of a request rule and the paths its
+	// condition reads.
+	conditionalRef := func(kind, raw string, when Condition) (path, error) {
+		if _, err := flatRefs(kind, when.paths...); err != nil {
+			return nil, err
 		}
-		return out, nil
+		return ref(kind, raw, false)
 	}
 	// flatKey returns raw without array markers, the key Equivalent and
 	// ListKeys are looked up by, and fails when another raw path has it.
@@ -206,7 +205,14 @@ func (p *Plugin) compile() error {
 		if err != nil {
 			return err
 		}
+		rule := validateRule{raw: raw, path: parsed, checks: checks}
 		for _, check := range checks {
+			if _, ok := check.(knownValues); ok {
+				rule.known = true
+			}
+			if nestsKnownValues(check) {
+				return fmt.Errorf("validate path %q: KnownValues must be a direct check, not inside All or Any", raw)
+			}
 			if rel, ok := check.(interface{ relativePaths() []string }); ok {
 				for _, key := range rel.relativePaths() {
 					if _, err := ref("validate", raw+"[]."+key, true); err != nil {
@@ -215,7 +221,7 @@ func (p *Plugin) compile() error {
 				}
 			}
 		}
-		p.validate = append(p.validate, validateRule{raw: raw, path: parsed, checks: checks})
+		p.validate = append(p.validate, rule)
 	}
 	for _, raw := range sortedKeys(r.Deprecated) {
 		if r.Deprecated[raw] == "" {
@@ -227,7 +233,12 @@ func (p *Plugin) compile() error {
 		}
 		p.validate = append(p.validate, validateRule{raw: raw, path: parsed, checks: []Check{deprecation(r.Deprecated[raw])}, severity: Warning})
 	}
-	if _, err := valueRefs("defaults", r.Defaults); err != nil {
+	for _, raw := range sortedKeys(r.Defaults) {
+		if r.Defaults[raw] == nil {
+			return fmt.Errorf("defaults path %q has no value", raw)
+		}
+	}
+	if _, err := flatRefs("defaults", sortedKeys(r.Defaults)...); err != nil {
 		return err
 	}
 	if p.forceNew, err = flatRefs("force_new", r.ForceNew...); err != nil {
@@ -280,19 +291,24 @@ func (p *Plugin) compile() error {
 			p.remote = append(p.remote, p.forceNew[i])
 		}
 	}
-	if p.putDefaults, err = valueRefs("put_defaults", r.PutDefaults); err != nil {
-		return err
+	p.putDefaults = make([]putDefault, len(r.PutDefaults))
+	for i, d := range r.PutDefaults {
+		if d.Value == nil {
+			return fmt.Errorf("put_defaults path %q has no value", d.Path)
+		}
+		parsed, err := conditionalRef("put_defaults", d.Path, d.When)
+		if err != nil {
+			return err
+		}
+		p.putDefaults[i] = putDefault{path: parsed, PutDefault: d}
 	}
 	if p.keepRemote, err = flatRefs("keep_remote", r.KeepRemote...); err != nil {
 		return err
 	}
 	p.strip = make([]stripRule, len(r.Strip))
 	for i, s := range r.Strip {
-		parsed, err := ref("strip", s.Path, false)
+		parsed, err := conditionalRef("strip", s.Path, s.When)
 		if err != nil {
-			return err
-		}
-		if _, err := flatRefs("strip", s.When.paths...); err != nil {
 			return err
 		}
 		p.strip[i] = stripRule{path: parsed, StripRule: s}

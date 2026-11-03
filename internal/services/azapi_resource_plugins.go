@@ -256,10 +256,11 @@ func withPluginDrift(option utils.UpdateJsonOption, p *plugins.Plugin) utils.Upd
 	return option
 }
 
-// pluginAttribute returns the azapi_resource attribute an ARM path lives in.
+// pluginAttribute returns the azapi_resource attribute an ARM path lives in;
+// "type" is the path of findings about the resource type itself.
 func pluginAttribute(armPath string) string {
 	switch armPath {
-	case "name", "location":
+	case "name", "location", "type":
 		return armPath
 	}
 	return "body"

@@ -4,6 +4,8 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/Azure/terraform-provider-azapi/internal/azure"
+	aztypes "github.com/Azure/terraform-provider-azapi/internal/azure/types"
 	"github.com/Azure/terraform-provider-azapi/internal/plugins"
 	"github.com/Azure/terraform-provider-azapi/internal/plugins/services/keyvault"
 	"github.com/Azure/terraform-provider-azapi/utils"
@@ -16,6 +18,15 @@ func vaultPlugin(t *testing.T) *plugins.Plugin {
 		t.Fatalf("NewRegistry: %v", err)
 	}
 	return r.Lookup("Microsoft.KeyVault/vaults", "2025-05-01")
+}
+
+func vaultDefinition(t *testing.T, version string) *aztypes.ResourceType {
+	t.Helper()
+	def, err := azure.GetResourceDefinition("Microsoft.KeyVault/vaults", version)
+	if err != nil || def == nil {
+		t.Fatalf("loading definition %s: %v", version, err)
+	}
+	return def
 }
 
 func vault(name string, properties map[string]any) map[string]any {
@@ -49,7 +60,8 @@ func TestVaultValidate(t *testing.T) {
 		}
 	}
 
-	if findings := p.Validate(vault("kv-demo-01", valid())); len(findings) != 0 {
+	def := vaultDefinition(t, "2025-05-01")
+	if findings := p.Validate(vault("kv-demo-01", valid()), def); len(findings) != 0 {
 		t.Fatalf("valid vault: unexpected findings %v", findings)
 	}
 
@@ -89,10 +101,22 @@ func TestVaultValidate(t *testing.T) {
 		if c.mutate != nil {
 			c.mutate(properties)
 		}
-		findings := p.Validate(vault(c.vaultName, properties))
+		findings := p.Validate(vault(c.vaultName, properties), def)
 		if len(findings) != 1 || findings[0].Path != c.wantPath {
 			t.Errorf("%s: findings = %v, want one at %s", c.name, findings, c.wantPath)
 		}
+	}
+
+	// 2021-10-01 does not declare the rotation permissions, which the plugin
+	// accepts in every version.
+	keys := func(permissions ...any) map[string]any {
+		return vault("kvdemo", map[string]any{"accessPolicies": []any{map[string]any{"permissions": map[string]any{"keys": permissions}}}})
+	}
+	if findings := p.Validate(keys("Rotate", "GetRotationPolicy", "Get"), vaultDefinition(t, "2021-10-01")); len(findings) != 0 {
+		t.Errorf("rotation permissions on 2021-10-01: findings %v, want none", findings)
+	}
+	if findings := p.Validate(keys("Fly"), vaultDefinition(t, "2021-10-01")); len(findings) != 1 {
+		t.Errorf("unknown permission on 2021-10-01: findings %v, want one", findings)
 	}
 }
 

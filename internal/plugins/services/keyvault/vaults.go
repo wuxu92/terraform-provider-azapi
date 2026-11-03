@@ -20,6 +20,11 @@ import (
 //   - a PUT without accessPolicies: "The parameter accessPolicies is not
 //     specified", with or without RBAC authorization
 //
+// Permissions, network ACL values and the SKU family are limited to the values
+// the API version's definition declares. Some versions' definitions omit
+// permissions that the others declare ("all" and the key release and rotation
+// permissions), so those are accepted in every version.
+//
 // The bicep definition states that access policies are ignored when RBAC
 // authorization is enabled; that rule is a warning.
 func Vaults() plugins.Plugin {
@@ -34,20 +39,20 @@ func Vaults() plugins.Plugin {
 					plugins.StringMatch(`^[a-zA-Z](-?[a-zA-Z0-9])*$`,
 						"must start with a letter, end with a letter or digit, and contain only letters, digits and non-consecutive hyphens"),
 				},
-				"properties.sku.family":                {plugins.OneOfIgnoreCase("A")},
+				"properties.sku.family":                {plugins.KnownValues()},
 				"properties.softDeleteRetentionInDays": {plugins.IntBetween(7, 90)},
 				"properties.enablePurgeProtection": {plugins.Forbid(
 					"purge protection can only be enabled, and enabling it is irreversible; omit the property to leave it disabled", false)},
-				"properties.networkAcls.defaultAction":                   {plugins.OneOfIgnoreCase("Allow", "Deny")},
-				"properties.networkAcls.bypass":                          {plugins.OneOfIgnoreCase("AzureServices", "None")},
+				"properties.networkAcls.defaultAction":                   {plugins.KnownValues()},
+				"properties.networkAcls.bypass":                          {plugins.KnownValues()},
 				"properties.networkAcls.ipRules[].value":                 {plugins.IPv4OrCIDR()},
 				"properties.networkAcls.virtualNetworkRules[].id":        {plugins.ResourceID("Microsoft.Network/virtualNetworks/subnets")},
 				"properties.accessPolicies":                              {plugins.MaxItems(1024)},
 				"properties.accessPolicies[].objectId":                   {plugins.UUID},
-				"properties.accessPolicies[].permissions.keys[]":         {plugins.OneOfIgnoreCase(keyPermissions...)},
-				"properties.accessPolicies[].permissions.secrets[]":      {plugins.OneOfIgnoreCase(secretPermissions...)},
-				"properties.accessPolicies[].permissions.certificates[]": {plugins.OneOfIgnoreCase(certificatePermissions...)},
-				"properties.accessPolicies[].permissions.storage[]":      {plugins.OneOfIgnoreCase(storagePermissions...)},
+				"properties.accessPolicies[].permissions.keys[]":         {plugins.KnownValues("all", "release", "rotate", "getrotationpolicy", "setrotationpolicy")},
+				"properties.accessPolicies[].permissions.secrets[]":      {plugins.KnownValues("all")},
+				"properties.accessPolicies[].permissions.certificates[]": {plugins.KnownValues("all")},
+				"properties.accessPolicies[].permissions.storage[]":      {plugins.KnownValues("all")},
 			},
 			Requirements: []plugins.Requirement{
 				{
@@ -69,8 +74,7 @@ func Vaults() plugins.Plugin {
 			// uses RBAC authorization. A new vault gets an empty list; an update
 			// keeps the policies Azure reports, so policies managed outside this
 			// resource survive. Configure accessPolicies = [] to remove them.
-			PutDefaults: map[string]any{"properties.accessPolicies": []any{}},
-			KeepRemote:  []string{"properties.accessPolicies"},
+			PutDefaults: []plugins.PutDefault{{Path: "properties.accessPolicies", Value: []any{}}},
 			Equivalent: map[string]plugins.Equivalence{
 				"properties.sku.name":                                  plugins.IgnoreCase,
 				"properties.networkAcls.defaultAction":                 plugins.IgnoreCase,
@@ -89,22 +93,3 @@ func Vaults() plugins.Plugin {
 		},
 	}
 }
-
-var (
-	keyPermissions = []string{
-		"all", "Backup", "Create", "Decrypt", "Delete", "Encrypt", "Get", "GetRotationPolicy", "Import", "List",
-		"Purge", "Recover", "Release", "Restore", "Rotate", "SetRotationPolicy", "Sign", "UnwrapKey", "Update",
-		"Verify", "WrapKey",
-	}
-	secretPermissions = []string{
-		"all", "Backup", "Delete", "Get", "List", "Purge", "Recover", "Restore", "Set",
-	}
-	certificatePermissions = []string{
-		"all", "Backup", "Create", "Delete", "DeleteIssuers", "Get", "GetIssuers", "Import", "List", "ListIssuers",
-		"ManageContacts", "ManageIssuers", "Purge", "Recover", "Restore", "SetIssuers", "Update",
-	}
-	storagePermissions = []string{
-		"all", "Backup", "Delete", "DeleteSAS", "Get", "GetSAS", "List", "ListSAS", "Purge", "Recover",
-		"RegenerateKey", "Restore", "Set", "SetSAS", "Update",
-	}
-)
