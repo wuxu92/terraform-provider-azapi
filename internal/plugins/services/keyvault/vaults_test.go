@@ -80,6 +80,9 @@ func TestVaultValidate(t *testing.T) {
 		{"ipv6 ip rule", "kvdemo", func(p map[string]any) {
 			p["networkAcls"].(map[string]any)["ipRules"] = []any{map[string]any{"value": "2001:db8::/32"}}
 		}, "properties.networkAcls.ipRules[0].value"},
+		{"private ip rule", "kvdemo", func(p map[string]any) {
+			p["networkAcls"].(map[string]any)["ipRules"] = []any{map[string]any{"value": "10.0.0.0/24"}}
+		}, "properties.networkAcls.ipRules[0].value"},
 		{"virtual network rule not a subnet", "kvdemo", func(p map[string]any) {
 			p["networkAcls"].(map[string]any)["virtualNetworkRules"] = []any{map[string]any{
 				"id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Network/virtualNetworks/vnet",
