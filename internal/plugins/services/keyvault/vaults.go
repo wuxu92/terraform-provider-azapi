@@ -24,7 +24,7 @@ func Vaults() plugins.Plugin {
 					"purge protection can only be enabled, and enabling it is irreversible; omit the property to leave it disabled", false)},
 				"properties.networkAcls.defaultAction":                   {plugins.KnownValues()},
 				"properties.networkAcls.bypass":                          {plugins.KnownValues()},
-				"properties.networkAcls.ipRules[].value":                 {plugins.IPv4OrCIDR()},
+				"properties.networkAcls.ipRules[].value":                 {plugins.IPv4OrCIDR(plugins.PublicOnly())},
 				"properties.networkAcls.virtualNetworkRules[].id":        {plugins.ResourceID("Microsoft.Network/virtualNetworks/subnets")},
 				"properties.accessPolicies":                              {plugins.MaxItems(1024)},
 				"properties.accessPolicies[].objectId":                   {plugins.UUID},

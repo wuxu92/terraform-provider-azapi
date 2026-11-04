@@ -71,7 +71,7 @@ Validation:
 - `properties.softDeleteRetentionInDays`: a whole number from 7 to 90.
 - `properties.enablePurgeProtection`: only `true` is accepted. Omit the property to leave purge protection disabled.
 - `properties.sku.family`, `properties.networkAcls.defaultAction` and `properties.networkAcls.bypass`: a value the API version defines.
-- `properties.networkAcls.ipRules[*].value`: an IPv4 address or IPv4 CIDR block.
+- `properties.networkAcls.ipRules[*].value`: a public IPv4 address or public IPv4 CIDR block. Private ranges (10.x, 172.16-31.x, 192.168.x) are rejected, as Azure does.
 - `properties.networkAcls.virtualNetworkRules[*].id`: a subnet resource ID.
 - `properties.accessPolicies`: at most 1024 entries. `properties.accessPolicies[*].objectId`: a UUID.
 - `properties.accessPolicies[*].permissions.keys`, `.secrets`, `.certificates` and `.storage`: Key Vault permissions the API version defines, compared case-insensitively. `all` and the key permissions `release`, `rotate`, `getrotationpolicy` and `setrotationpolicy` are accepted in every version, although some versions do not define them.
