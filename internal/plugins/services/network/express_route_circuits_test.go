@@ -11,13 +11,13 @@ import (
 
 const circuitType = "Microsoft.Network/expressRouteCircuits"
 
-func circuitPlugin(t *testing.T) *plugins.Plugin {
+func circuitPlugin(t *testing.T, version string) *plugins.Plugin {
 	t.Helper()
 	r, err := plugins.NewRegistry(network.ExpressRouteCircuits())
 	if err != nil {
 		t.Fatalf("NewRegistry: %v", err)
 	}
-	p := r.Lookup(circuitType, "2025-07-01")
+	p := r.Lookup(circuitType, version)
 	if p == nil {
 		t.Fatal("plugin not found")
 	}
@@ -38,10 +38,20 @@ func provider(name, location string, mbps float64) map[string]any {
 	}}
 }
 
+// withSku sets the SKU of doc; an empty family is omitted.
+func withSku(doc map[string]any, tier, family string) map[string]any {
+	sku := map[string]any{"name": tier + "_" + family, "tier": tier}
+	if family != "" {
+		sku["family"] = family
+	}
+	doc["sku"] = sku
+	return doc
+}
+
 const portID = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Network/expressRoutePorts/port"
 
 func TestExpressRouteCircuitValidate(t *testing.T) {
-	p := circuitPlugin(t)
+	p := circuitPlugin(t, "2025-07-01")
 	def, err := azure.GetResourceDefinition(circuitType, "2025-07-01")
 	if err != nil || def == nil {
 		t.Fatalf("loading definition: %v", err)
@@ -70,7 +80,7 @@ func TestExpressRouteCircuitValidate(t *testing.T) {
 }
 
 func TestExpressRouteCircuitPlanDiff(t *testing.T) {
-	p := circuitPlugin(t)
+	p := circuitPlugin(t, "2025-07-01")
 	existing := circuit(provider("Equinix", "Silicon Valley", 100))
 	withAuthorizationKey := circuit(provider("Equinix", "Silicon Valley", 100))
 	withAuthorizationKey["properties"].(map[string]any)["authorizationKey"] = "key"
@@ -101,6 +111,14 @@ func TestExpressRouteCircuitPlanDiff(t *testing.T) {
 		{name: "authorization key on create", planned: withAuthorizationKey,
 			wantFinding: "properties.authorizationKey", wantSeverity: plugins.Warning},
 		{name: "authorization key on update", prior: existing, planned: withAuthorizationKey},
+		{name: "family downgrades", prior: withSku(circuit(provider("Equinix", "Silicon Valley", 100)), "Standard", "UnlimitedData"),
+			planned: existing, wantReplace: "sku.family"},
+		{name: "family upgrades", prior: existing,
+			planned: withSku(circuit(provider("Equinix", "Silicon Valley", 100)), "Standard", "UnlimitedData")},
+		{name: "basic with metered data", planned: withSku(circuit(provider("Equinix", "Silicon Valley", 50)), "Basic", "MeteredData"),
+			wantFinding: "sku.family"},
+		{name: "local with unlimited data", planned: withSku(circuit(provider("Equinix", "Silicon Valley", 1000)), "Local", "UnlimitedData")},
+		{name: "basic without family", planned: withSku(circuit(provider("Equinix", "Silicon Valley", 50)), "Basic", "")},
 	}
 	for _, c := range cases {
 		got := p.PlanDiff(plugins.Diff{Prior: c.prior, Planned: c.planned})
@@ -115,8 +133,33 @@ func TestExpressRouteCircuitPlanDiff(t *testing.T) {
 	}
 }
 
+func TestExpressRouteCircuitMultiCloud(t *testing.T) {
+	multiCloud := func(properties map[string]any) map[string]any {
+		properties["serviceProviderProperties"] = provider("AWS", "useast", 1000)["serviceProviderProperties"]
+		return withSku(circuit(properties), "MultiCloud", "MeteredData")
+	}
+	cases := []struct {
+		name        string
+		version     string
+		planned     map[string]any
+		wantFinding string
+	}{
+		{"no partner identity", "2025-09-01", multiCloud(map[string]any{}), "properties.partnerAccountId"},
+		{"partner account", "2025-09-01", multiCloud(map[string]any{"partnerAccountId": "123456789012"}), ""},
+		{"activation key", "2025-09-01", multiCloud(map[string]any{"activationKey": "key"}), ""},
+		{"standard without partner identity", "2025-09-01", circuit(provider("Equinix", "Silicon Valley", 50)), ""},
+		{"before partner identity existed", "2025-07-01", multiCloud(map[string]any{}), ""},
+	}
+	for _, c := range cases {
+		got := circuitPlugin(t, c.version).PlanDiff(plugins.Diff{Planned: c.planned})
+		if paths := findingPaths(got.Findings); !reflect.DeepEqual(paths, nonEmpty(c.wantFinding)) {
+			t.Errorf("%s: findings %v, want %v", c.name, got.Findings, nonEmpty(c.wantFinding))
+		}
+	}
+}
+
 func TestExpressRouteCircuitPreparePut(t *testing.T) {
-	p := circuitPlugin(t)
+	p := circuitPlugin(t, "2025-07-01")
 	peerings := []any{map[string]any{"name": "AzurePrivatePeering"}}
 	authorizations := []any{map[string]any{"name": "auth1"}}
 	remote := map[string]any{"properties": map[string]any{"peerings": peerings, "authorizations": authorizations}}

@@ -7,13 +7,17 @@ import (
 )
 
 // ExpressRouteCircuits returns the plugin for
-// Microsoft.Network/expressRouteCircuits. The rules are not confirmed live, so
-// the plugin is advisory.
+// Microsoft.Network/expressRouteCircuits. Most rules for service-provider
+// circuits were confirmed live at API version 2026-05-01; the ExpressRoute
+// Direct rules, the drift equivalences and the authorization key warning were
+// not, so the plugin is advisory.
 func ExpressRouteCircuits() plugins.Plugin {
 	return plugins.Plugin{
 		Type:     "Microsoft.Network/expressRouteCircuits",
 		Versions: plugins.From("2018-08-01"),
 		Rules: plugins.Rules{
+			// Azure assumes these when the configuration omits them.
+			Defaults: map[string]any{"sku.tier": "Standard", "sku.family": "UnlimitedData"},
 			Validate: map[string][]plugins.Check{
 				"sku.tier":                       {plugins.KnownValues()},
 				"sku.family":                     {plugins.KnownValues()},
@@ -35,10 +39,19 @@ func ExpressRouteCircuits() plugins.Plugin {
 				plugins.RequiredWhen(plugins.Present("properties.expressRoutePort"),
 					"must be set when `properties.expressRoutePort` is set",
 					"properties.bandwidthInGbps"),
+				[]plugins.Requirement{{
+					Path:    "sku.family",
+					When:    plugins.OneOf("sku.tier", "Basic", "Local"),
+					Then:    plugins.Not(plugins.Equal("sku.family", "MeteredData")),
+					Message: "cannot be `MeteredData` when `sku.tier` is `{sku.tier}`",
+					On:      plugins.Create,
+				}},
 			),
 			Transitions: map[string][]plugins.Transition{
 				"properties.serviceProviderProperties.bandwidthInMbps": {plugins.NoDecrease(plugins.Replace,
 					"cannot decrease from {from} to {to} in place, so the resource must be replaced")},
+				"sku.family": {plugins.OneWay("UnlimitedData", "MeteredData", plugins.Replace,
+					"cannot change from {from} to {to} in place, so the resource must be replaced")},
 			},
 			// Peerings and authorizations are child resources, usually managed
 			// separately.
@@ -55,6 +68,19 @@ func ExpressRouteCircuits() plugins.Plugin {
 					"properties.authorizationKey": {{From: plugins.Creating, To: plugins.IsSet, Outcome: plugins.Warn,
 						Message: "is not applied when the circuit is created; apply again after creation to set it"}},
 				},
+			},
+		}, {
+			// MultiCloud circuits and their partner identity properties.
+			Versions: plugins.From("2025-09-01"),
+			Rules: plugins.Rules{
+				Requirements: []plugins.Requirement{{
+					Path: "properties.partnerAccountId",
+					When: plugins.Equal("sku.tier", "MultiCloud"),
+					Then: plugins.Or(plugins.Present("properties.partnerAccountId"),
+						plugins.Present("properties.activationKey")),
+					Message: "or `properties.activationKey` must be set when `sku.tier` is `MultiCloud`",
+					On:      plugins.Create,
+				}},
 			},
 		}},
 	}
