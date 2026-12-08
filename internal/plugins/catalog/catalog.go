@@ -7,6 +7,7 @@ import (
 	"github.com/Azure/terraform-provider-azapi/internal/plugins"
 	"github.com/Azure/terraform-provider-azapi/internal/plugins/services/authorization"
 	"github.com/Azure/terraform-provider-azapi/internal/plugins/services/keyvault"
+	"github.com/Azure/terraform-provider-azapi/internal/plugins/services/network"
 	"github.com/Azure/terraform-provider-azapi/internal/plugins/services/storage"
 )
 
@@ -14,5 +15,6 @@ import (
 var Registry = plugins.MustNewRegistry(slices.Concat(
 	authorization.Plugins(),
 	keyvault.Plugins(),
+	network.Plugins(),
 	storage.Plugins(),
 )...)

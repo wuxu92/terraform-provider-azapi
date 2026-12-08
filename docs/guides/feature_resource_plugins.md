@@ -145,6 +145,28 @@ resource "azapi_resource" "vault" {
 }
 ```
 
+### Microsoft.Network/expressRouteCircuits (API versions 2018-08-01 and later, advisory)
+
+Validation:
+
+- `sku.tier` and `sku.family`: a value the API version defines.
+- `properties.expressRoutePort.id`: an ExpressRoute port resource ID.
+
+Plan-time checks:
+
+- `properties.serviceProviderProperties` cannot be set together with `properties.expressRoutePort` or `properties.bandwidthInGbps`.
+- `properties.serviceProviderProperties` requires `serviceProviderName`, `peeringLocation` and `bandwidthInMbps`; `properties.expressRoutePort` requires `properties.bandwidthInGbps`.
+- Changing `serviceProviderName`, `peeringLocation` or `properties.expressRoutePort.id`, or decreasing `bandwidthInMbps`, plans a replacement.
+- Warning, from API version 2021-08-01: `properties.authorizationKey` is not applied when the circuit is created. Apply again after creation to set it.
+
+Request adjustments:
+
+- An update resends the circuit's current `properties.peerings` and `properties.authorizations` when `body` omits them, so peerings and authorizations managed as separate resources are kept.
+
+Drift:
+
+- `serviceProviderName` and `peeringLocation` are compared case-insensitively.
+
 ### Microsoft.Storage/storageAccounts (API versions 2023-05-01 and later, advisory)
 
 Validation:
