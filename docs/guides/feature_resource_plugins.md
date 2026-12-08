@@ -156,7 +156,9 @@ Plan-time checks:
 
 - `properties.serviceProviderProperties` cannot be set together with `properties.expressRoutePort` or `properties.bandwidthInGbps`.
 - `properties.serviceProviderProperties` requires `serviceProviderName`, `peeringLocation` and `bandwidthInMbps`; `properties.expressRoutePort` requires `properties.bandwidthInGbps`.
-- Changing `serviceProviderName`, `peeringLocation` or `properties.expressRoutePort.id`, or decreasing `bandwidthInMbps`, plans a replacement.
+- `sku.family` cannot be `MeteredData` when `sku.tier` is `Basic` or `Local`, on create. When the configuration omits them, `sku.tier` is taken to be `Standard` and `sku.family` `UnlimitedData`, as Azure assumes.
+- From API version 2025-09-01: a `MultiCloud` circuit requires `properties.partnerAccountId` or `properties.activationKey`, on create.
+- Changing `serviceProviderName`, `peeringLocation` or `properties.expressRoutePort.id`, decreasing `bandwidthInMbps`, or changing `sku.family` from `UnlimitedData` to `MeteredData`, plans a replacement.
 - Warning, from API version 2021-08-01: `properties.authorizationKey` is not applied when the circuit is created. Apply again after creation to set it.
 
 Request adjustments:
