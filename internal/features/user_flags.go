@@ -1,5 +1,7 @@
 package features
 
+import "github.com/Azure/terraform-provider-azapi/internal/plugins"
+
 type UserFeatures struct {
 	DefaultTags              map[string]string
 	DefaultLocation          string
@@ -8,7 +10,7 @@ type UserFeatures struct {
 	IgnoreNoOpChanges        bool
 	DisableDefaultOutput     bool
 	PreserveResourceIDCasing bool
-	EnableResourcePlugins    bool
+	ResourcePlugins          plugins.Policy
 }
 
 func Default() UserFeatures {
@@ -20,6 +22,6 @@ func Default() UserFeatures {
 		IgnoreNoOpChanges:        true,
 		DisableDefaultOutput:     false,
 		PreserveResourceIDCasing: false,
-		EnableResourcePlugins:    false,
+		ResourcePlugins:          plugins.Policy{},
 	}
 }

@@ -103,9 +103,7 @@ func TestAccGenericResource_resourcePluginsVaults(t *testing.T) {
 
 func (r GenericResource) resourcePluginsVaults(data acceptance.TestData, enabled bool, properties string) string {
 	return fmt.Sprintf(`
-provider "azapi" {
-  enable_resource_plugins = %[2]t
-}
+%[2]s
 
 %[1]s
 
@@ -127,8 +125,9 @@ resource "azapi_resource" "test" {
     }
   }
   response_export_values = ["properties.accessPolicies", "properties.enabledForDeployment"]
+  resource_plugin        = "full"
 }
-`, r.template(data), enabled, data.RandomString, properties)
+`, r.template(data), resourcePluginsProvider(enabled, "Microsoft.KeyVault/vaults"), data.RandomString, properties)
 }
 
 func TestAccGenericResource_resourcePluginsRoleAssignments(t *testing.T) {
@@ -152,7 +151,8 @@ func TestAccGenericResource_resourcePluginsRoleAssignments(t *testing.T) {
 			ExpectNonEmptyPlan: true,
 		},
 		{
-			// The plugin is advisory: its findings are warnings, so the plan succeeds.
+			// The plugin is advisory: its findings are warnings, so the plan
+			// succeeds.
 			Config:             r.resourcePluginsRoleAssignments(data, true, invalid),
 			PlanOnly:           true,
 			ExpectNonEmptyPlan: true,
@@ -165,13 +165,14 @@ func TestAccGenericResource_resourcePluginsRoleAssignments(t *testing.T) {
 			),
 		},
 		{
-			// The plugin sends null for the removed properties; an update that
-			// omits them leaves them on the role assignment.
+			// The plugin is advisory, so with resource_plugin = "full" its
+			// clear_on_remove rules still do not run: the update omits the
+			// removed properties, which leaves them on the role assignment.
 			Config: r.resourcePluginsRoleAssignments(data, true, ""),
 			Check: resource.ComposeTestCheckFunc(
 				check.That(data.ResourceName).ExistsInAzure(r),
-				check.That(data.ResourceName).Key("output.properties.description").DoesNotExist(),
-				check.That(data.ResourceName).Key("output.properties.condition").DoesNotExist(),
+				check.That(data.ResourceName).Key("output.properties.description").HasValue("acceptance test"),
+				check.That(data.ResourceName).Key("output.properties.condition").Exists(),
 			),
 		},
 	})
@@ -179,9 +180,7 @@ func TestAccGenericResource_resourcePluginsRoleAssignments(t *testing.T) {
 
 func (r GenericResource) resourcePluginsRoleAssignments(data acceptance.TestData, enabled bool, properties string) string {
 	return fmt.Sprintf(`
-provider "azapi" {
-  enable_resource_plugins = %[2]t
-}
+%[2]s
 
 %[1]s
 
@@ -199,15 +198,18 @@ resource "azapi_resource" "test" {
     }
   }
   response_export_values = ["properties.description", "properties.condition"]
+  resource_plugin        = "full"
 }
-`, r.template(data), enabled, data.RandomString, properties)
+`, r.template(data), resourcePluginsProvider(enabled, "Microsoft.Authorization/roleAssignments"), data.RandomString, properties)
 }
 
 func TestAccGenericResource_resourcePluginsStorageAccounts(t *testing.T) {
 	data := acceptance.BuildTestData(t, "azapi_resource", "test")
 	r := GenericResource{}
 
-	// Bicep accepts a private IP rule; the plugin flags it.
+	// Bicep accepts a private IP rule; the plugin rejects it, as Azure does:
+	// the plugin is verified through this API version, so its findings are
+	// errors.
 	const invalid = `
       networkAcls = {
         defaultAction = "Allow"
@@ -225,8 +227,8 @@ func TestAccGenericResource_resourcePluginsStorageAccounts(t *testing.T) {
       }
 `
 	// The API rejects an update that sends encryption without
-	// requireInfrastructureEncryption; the plugin's KeepRemote resends the
-	// account's value.
+	// requireInfrastructureEncryption; the plugin's resend_immutable rule
+	// resends the account's value.
 	const encryptionWithoutInfrastructure = `
       minimumTlsVersion = "TLS1_2"
       encryption = {
@@ -257,10 +259,9 @@ func TestAccGenericResource_resourcePluginsStorageAccounts(t *testing.T) {
 			ExpectNonEmptyPlan: true,
 		},
 		{
-			// The plugin is advisory: its findings are warnings, so the plan succeeds.
-			Config:             r.resourcePluginsStorageAccounts(data, true, invalid),
-			PlanOnly:           true,
-			ExpectNonEmptyPlan: true,
+			Config:      r.resourcePluginsStorageAccounts(data, true, invalid),
+			PlanOnly:    true,
+			ExpectError: regexp.MustCompile(`must\s+not\s+be\s+a\s+private\s+\(RFC\s+1918\)\s+address`),
 		},
 		{
 			Config: r.resourcePluginsStorageAccounts(data, true, infrastructureEncryption),
@@ -290,9 +291,7 @@ func TestAccGenericResource_resourcePluginsStorageAccounts(t *testing.T) {
 
 func (r GenericResource) resourcePluginsStorageAccounts(data acceptance.TestData, enabled bool, properties string) string {
 	return fmt.Sprintf(`
-provider "azapi" {
-  enable_resource_plugins = %[2]t
-}
+%[2]s
 
 %[1]s
 
@@ -310,6 +309,23 @@ resource "azapi_resource" "test" {
 %[4]s
     }
   }
+  resource_plugin = "full"
 }
-`, r.template(data), enabled, data.RandomString, properties)
+`, r.template(data), resourcePluginsProvider(enabled, "Microsoft.Storage/storageAccounts"), data.RandomString, properties)
+}
+
+// resourcePluginsProvider returns a provider block that enables resource
+// plugins, or not, and allows every effect for resourceType, so a resource
+// with resource_plugin = "full" runs every rule its plugin is verified for.
+func resourcePluginsProvider(enabled bool, resourceType string) string {
+	return fmt.Sprintf(`
+provider "azapi" {
+  resource_plugins = {
+    enabled = %t
+    allowed_effects = {
+      %q = ["replace", "request", "drift"]
+    }
+  }
+}
+`, enabled, resourceType)
 }

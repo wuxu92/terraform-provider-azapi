@@ -23,6 +23,9 @@ func (p Plugin) split() ([]Plugin, error) {
 	if err := p.Versions.validate(); err != nil {
 		return nil, err
 	}
+	if p.Enforce && !p.Versions.Contains(p.VerifiedThrough) {
+		return nil, fmt.Errorf("VerifiedThrough %q is outside %s", p.VerifiedThrough, p.Versions)
+	}
 	if len(p.Versioned) == 0 {
 		return []Plugin{p}, nil
 	}
@@ -41,7 +44,7 @@ func (p Plugin) split() ([]Plugin, error) {
 
 	var pieces []Plugin
 	for i := 0; i+1 < len(bounds); i++ {
-		piece := Plugin{Type: p.Type, Versions: VersionRange{From: bounds[i]}, Enforce: p.Enforce, Rules: p.Rules}
+		piece := Plugin{Type: p.Type, Versions: VersionRange{From: bounds[i]}, Previews: p.Previews, Enforce: p.Enforce, VerifiedThrough: p.VerifiedThrough, Rules: p.Rules}
 		if bounds[i+1] != openEnd {
 			piece.Versions.Until = bounds[i+1]
 		}
@@ -69,25 +72,25 @@ func (p Plugin) split() ([]Plugin, error) {
 // base first, and repeated paths are dropped; Validate checks for the same
 // path are appended. Unsupported set by both, or a path that base and add both
 // set in Deprecated, Defaults, Transitions, Equivalent or ListKeys, is an
-// error, because one rule must own it. CustomizeDiff and BeforePut run base
-// first.
+// error, because one rule must own it. A rule ID both set is rejected when
+// the piece compiles.
 func mergeRules(base, add Rules) (Rules, error) {
 	if base.Unsupported != "" && add.Unsupported != "" {
 		return Rules{}, errors.New("unsupported is set by two rule sets")
 	}
 	out := Rules{
-		Unsupported:   cmp.Or(base.Unsupported, add.Unsupported),
-		Validate:      mergeChecks(base.Validate, add.Validate),
-		ForceNew:      appendNew(base.ForceNew, add.ForceNew),
-		Requirements:  concat(base.Requirements, add.Requirements),
-		Retired:       concat(base.Retired, add.Retired),
-		CustomizeDiff: chainCustomizeDiff(base.CustomizeDiff, add.CustomizeDiff),
-		RemotePaths:   appendNew(base.RemotePaths, add.RemotePaths),
-		PutDefaults:   concat(base.PutDefaults, add.PutDefaults),
-		KeepRemote:    appendNew(base.KeepRemote, add.KeepRemote),
-		CreateOnly:    appendNew(base.CreateOnly, add.CreateOnly),
-		Strip:         concat(base.Strip, add.Strip),
-		BeforePut:     chainBeforePut(base.BeforePut, add.BeforePut),
+		Unsupported:      cmp.Or(base.Unsupported, add.Unsupported),
+		Validate:         mergeChecks(base.Validate, add.Validate),
+		ForceNew:         appendNew(base.ForceNew, add.ForceNew),
+		Requirements:     concat(base.Requirements, add.Requirements),
+		Retired:          concat(base.Retired, add.Retired),
+		CustomizeDiff:    concat(base.CustomizeDiff, add.CustomizeDiff),
+		RemotePaths:      appendNew(base.RemotePaths, add.RemotePaths),
+		PreserveChildren: concat(base.PreserveChildren, add.PreserveChildren),
+		ResendImmutable:  concat(base.ResendImmutable, add.ResendImmutable),
+		OmitOnUpdate:     concat(base.OmitOnUpdate, add.OmitOnUpdate),
+		ClearOnRemove:    concat(base.ClearOnRemove, add.ClearOnRemove),
+		RequiredOnCreate: concat(base.RequiredOnCreate, add.RequiredOnCreate),
 	}
 	var err error
 	if out.Deprecated, err = mergeOwned("deprecated", base.Deprecated, add.Deprecated); err != nil {
@@ -156,31 +159,4 @@ func mergeOwned[V any](kind string, a, b map[string]V) (map[string]V, error) {
 		out[k] = b[k]
 	}
 	return out, nil
-}
-
-func chainCustomizeDiff(a, b func(Diff) DiffResult) func(Diff) DiffResult {
-	if a == nil {
-		return b
-	}
-	if b == nil {
-		return a
-	}
-	return func(d Diff) DiffResult {
-		out := a(d)
-		out.add(b(d))
-		return out
-	}
-}
-
-func chainBeforePut(a, b func(*Put)) func(*Put) {
-	if a == nil {
-		return b
-	}
-	if b == nil {
-		return a
-	}
-	return func(put *Put) {
-		a(put)
-		b(put)
-	}
 }

@@ -43,7 +43,7 @@ func (p *Plugin) Resolve(def *aztypes.ResourceType) []error {
 			errs = append(errs, fmt.Errorf("validate path %q uses KnownValues, but %s declares no values there", rule.raw, def.Name))
 		}
 		for _, check := range rule.checks {
-			lc, ok := check.(literalCheck)
+			lc, ok := check.check.(literalCheck)
 			if !ok {
 				continue
 			}

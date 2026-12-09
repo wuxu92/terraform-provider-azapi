@@ -2,7 +2,6 @@ package plugins
 
 import (
 	"errors"
-	"time"
 
 	aztypes "github.com/Azure/terraform-provider-azapi/internal/azure/types"
 )
@@ -19,6 +18,19 @@ func IsUnknown(v any) bool {
 	return ok
 }
 
+// Hidden stands in for a value the configuration sets in sensitive_body: it
+// is present, but rules never see it. Present holds for it, value conditions
+// and checks skip it, and ForceNew and Transitions ignore it.
+var Hidden any = hiddenValue{}
+
+type hiddenValue struct{}
+
+// IsHidden reports whether v is Hidden.
+func IsHidden(v any) bool {
+	_, ok := v.(hiddenValue)
+	return ok
+}
+
 // Severity tells azapi_resource how to report a finding.
 type Severity int
 
@@ -31,8 +43,10 @@ const (
 )
 
 // Finding is a rule outcome at a concrete ARM path, e.g.
-// "properties.accessPolicies[0].objectId".
+// "properties.accessPolicies[0].objectId". Rule is the ID of the rule that
+// produced it; see RuleInfo.
 type Finding struct {
+	Rule     string
 	Path     string
 	Message  string
 	Severity Severity
@@ -41,17 +55,19 @@ type Finding struct {
 // Validate runs the Validate and Deprecated rules against an ARM request
 // document. def is the bicep definition of the configured API version, which
 // KnownValues reads; KnownValues checks are skipped when it is nil.
+// KnownValues findings are warnings: Azure may accept a value its definition
+// does not list yet.
 func (p *Plugin) Validate(doc map[string]any, def *aztypes.ResourceType) []Finding {
 	var out []Finding
 	for _, rule := range p.validate {
 		checks := rule.checksFor(def)
 		rule.path.visit(doc, func(at string, v any) {
-			if v == nil || IsUnknown(v) {
+			if v == nil || IsUnknown(v) || IsHidden(v) {
 				return
 			}
 			for _, check := range checks {
-				if err := check.Check(v); err != nil {
-					out = append(out, Finding{Path: at, Message: err.Error(), Severity: rule.severity})
+				if err := check.check.Check(v); err != nil {
+					out = append(out, Finding{Rule: rule.id, Path: at, Message: err.Error(), Severity: check.severity})
 				}
 			}
 		})
@@ -61,17 +77,17 @@ func (p *Plugin) Validate(doc map[string]any, def *aztypes.ResourceType) []Findi
 
 // checksFor returns the checks of r with KnownValues bound to the values def
 // declares at the rule's path; without def, they are dropped.
-func (r validateRule) checksFor(def *aztypes.ResourceType) []Check {
+func (r validateRule) checksFor(def *aztypes.ResourceType) []severityCheck {
 	if !r.known {
 		return r.checks
 	}
-	out := make([]Check, 0, len(r.checks))
+	out := make([]severityCheck, 0, len(r.checks))
 	for _, check := range r.checks {
-		if k, ok := check.(knownValues); ok {
+		if k, ok := check.check.(knownValues); ok {
 			if def == nil {
 				continue
 			}
-			check = k.bind(declaredValues(def, r.path))
+			check.check = k.bind(declaredValues(def, r.path))
 		}
 		out = append(out, check)
 	}
@@ -84,29 +100,70 @@ func deprecation(message string) Check {
 	return CheckFunc(func(any) error { return err })
 }
 
-// Diff holds the documents a plan-time decision compares. Prior is nil when the
-// resource is being created. Otherwise it is the state body azapi_resource
-// last refreshed: configured paths only, so a property the configuration never
-// set is absent from Prior. Remote holds the RemotePaths and ForceNew values as
-// of the last refresh; it is nil on create and when the plugin declares
-// neither.
+// Diff holds the documents a plan-time decision compares.
+//
+//   - Prior is nil when the resource is being created. Otherwise it is the
+//     state body azapi_resource last refreshed: configured paths only, so a
+//     property the configuration never set is absent from Prior.
+//   - Planned is the planned document.
+//   - Remote holds the values Azure had at the last read for the paths the
+//     rules read (see RemoteDocument). It is nil when no such read is
+//     available for the current rules: then a property Prior lacks has no
+//     known value in Azure, and rules that need it are skipped.
+//   - Date is the evaluation date (YYYY-MM-DD) for Retired; when it is empty,
+//     only retirements without Since apply.
 type Diff struct {
 	Prior   map[string]any
 	Planned map[string]any
 	Remote  map[string]any
-}
-
-// priorValue returns the prior value at p: from Prior, else from Remote.
-func (d Diff) priorValue(p path) any {
-	if v := lookupValue(d.Prior, p); v != nil {
-		return v
-	}
-	return lookupValue(d.Remote, p)
+	Date    string
 }
 
 func lookupValue(doc map[string]any, p path) any {
 	v, _ := p.lookup(doc)
 	return v
+}
+
+// priorSide returns the value Azure has at p and whether it is known: nothing
+// on create; on update the prior value, else the remote value; when the remote
+// values are available but lack the property, Rules.Defaults. Without remote
+// values, a property Prior lacks is not known.
+func (p *Plugin) priorSide(d Diff, at path, raw string) (any, bool) {
+	if d.Prior == nil {
+		return nil, true
+	}
+	if v := lookupValue(d.Prior, at); v != nil {
+		return v, true
+	}
+	if d.Remote == nil {
+		return nil, false
+	}
+	if v := lookupValue(d.Remote, at); v != nil {
+		return v, true
+	}
+	return jsonValue(p.Rules.Defaults[raw]), true
+}
+
+// fallback returns what a value condition reads for a property the planned
+// document omits: the remote value when the remote values are available, the
+// prior value without them, and Rules.Defaults when Azure has none. On create
+// Azure has none. On update without remote values, a property Prior lacks is
+// not known.
+func (p *Plugin) fallback(d Diff) func(at path, raw string) (any, bool) {
+	return func(at path, raw string) (any, bool) {
+		switch {
+		case d.Remote != nil:
+			if v := lookupValue(d.Remote, at); v != nil {
+				return v, true
+			}
+		case d.Prior != nil:
+			if v := lookupValue(d.Prior, at); v != nil {
+				return v, true
+			}
+			return nil, false
+		}
+		return jsonValue(p.Rules.Defaults[raw]), true
+	}
 }
 
 // DiffResult is the outcome of plan-time rules.
@@ -124,44 +181,50 @@ func (r *DiffResult) add(more DiffResult) {
 }
 
 // PlanDiff applies ForceNew, Requirements, Transitions (ordered by path),
-// Retired and CustomizeDiff, in that order. The prior side of ForceNew,
-// Transitions and Retired reads Remote when Prior lacks the property; ForceNew
-// then reads Rules.Defaults. A ForceNew path triggers when the planned
-// document sets it to a value that is not the same as the prior side (see
-// same) or is unknown; removing it from the configuration leaves the remote
-// value alone and does not.
+// Retired and CustomizeDiff, in that order.
+//
+// A ForceNew path triggers on update when the planned document sets it to a
+// value that is not the same as the value Azure has (see priorSide and same),
+// or to Unknown. A null or omitted planned value leaves the remote value alone
+// and does not trigger, and neither does a property whose value in Azure is
+// not known: missing data never plans a replacement.
 func (p *Plugin) PlanDiff(d Diff) DiffResult {
 	var out DiffResult
 	if d.Prior != nil {
 		for i, fp := range p.forceNew {
-			planned, set := fp.lookup(d.Planned)
-			if !set {
-				continue
-			}
 			raw := p.Rules.ForceNew[i]
-			prior := d.priorValue(fp)
-			if prior == nil {
-				prior = jsonValue(p.Rules.Defaults[raw])
-			}
-			if prior != nil && !IsUnknown(planned) && p.same(raw, planned, prior) {
+			planned := lookupValue(d.Planned, fp)
+			if planned == nil || IsHidden(planned) {
 				continue
 			}
-			out.Replace = append(out.Replace, Finding{
-				Path:    raw,
-				Message: "cannot be changed in place, so the resource must be replaced",
-			})
+			prior, known := p.priorSide(d, fp, raw)
+			if !known {
+				continue
+			}
+			finding := Finding{Rule: "force_new:" + raw, Path: raw, Message: "cannot be changed in place, so the resource must be replaced"}
+			if IsUnknown(planned) {
+				finding.Message = "may change, which requires replacing the resource"
+			} else if prior != nil && p.same(raw, planned, prior) {
+				continue
+			}
+			out.Replace = append(out.Replace, finding)
 		}
 	}
-	out.Findings = append(out.Findings, checkRequirements(d, p.Rules.Requirements, p.fallback(d.Remote, d.Prior))...)
+	out.Findings = append(out.Findings, checkRequirements(d, p.Rules.Requirements, p.fallback(d))...)
 	for _, t := range p.transitions {
 		t.check(p, d, &out)
 	}
-	today := time.Now().UTC().Format(time.DateOnly)
 	for _, r := range p.retired {
-		r.check(d, today, &out)
+		r.check(p, d, d.Date, &out)
 	}
-	if p.Rules.CustomizeDiff != nil {
-		out.add(p.Rules.CustomizeDiff(d))
+	for _, c := range p.Rules.CustomizeDiff {
+		result := c.Check(d)
+		for _, list := range [][]Finding{result.Replace, result.Findings} {
+			for i := range list {
+				list[i].Rule = c.ID
+			}
+		}
+		out.add(result)
 	}
 	return out
 }
@@ -173,97 +236,11 @@ func (p *Plugin) same(at string, planned, prior any) bool {
 	return equalValue(planned, prior) || p.Equivalent(at, planned, prior)
 }
 
-// fallback returns the value a condition reads for a property the document
-// omits: the remote value, else the prior value, else Rules.Defaults.
-func (p *Plugin) fallback(remote, prior map[string]any) func(at path, raw string) any {
-	return func(at path, raw string) any {
-		for _, doc := range []map[string]any{remote, prior} {
-			if v := lookupValue(doc, at); v != nil && !IsUnknown(v) {
-				return v
-			}
-		}
-		return jsonValue(p.Rules.Defaults[raw])
-	}
-}
-
-// Put is the request azapi_resource is about to send.
-type Put struct {
-	// Body is the request body, edited in place.
-	Body map[string]any
-	// Update is true when the request updates an existing resource.
-	Update bool
-	// Remote is the resource as Azure returns it before an update when
-	// PutNeedsRemote reports true; nil otherwise.
-	Remote map[string]any
-}
-
-// PutNeedsRemote reports whether PreparePut reads Put.Remote on update.
-func (p *Plugin) PutNeedsRemote() bool {
-	return len(p.keepRemote) != 0 || len(p.putDefaults) != 0 || len(p.strip) != 0 || p.Rules.BeforePut != nil
-}
-
-// PreparePut shapes the request body: on update KeepRemote and CreateOnly,
-// then PutDefaults, Strip and BeforePut.
-func (p *Plugin) PreparePut(put *Put) {
-	if put.Remote != nil {
-		for _, kp := range p.keepRemote {
-			obj, key, ok := kp.parent(put.Body, false)
-			if !ok || obj[key] != nil {
-				continue
-			}
-			if v := lookupValue(put.Remote, kp); v != nil {
-				obj[key] = v
-			}
-		}
-	}
-	if put.Update {
-		for _, c := range p.createOnly {
-			c.delete(put.Body)
-		}
-	}
-	s := scope{doc: put.Body, fallback: p.fallback(put.Remote, nil)}
-	for _, d := range p.putDefaults {
-		if lookupValue(put.Body, d.path) != nil {
-			continue
-		}
-		if holds, known := d.When.holds(s); !known || !holds {
-			continue
-		}
-		v := lookupValue(put.Remote, d.path)
-		if v == nil {
-			v = d.Value
-		}
-		d.path.set(put.Body, v)
-	}
-	for _, strip := range p.strip {
-		if holds, known := strip.When.holds(s); known && holds {
-			strip.path.delete(put.Body)
-		}
-	}
-	if p.Rules.BeforePut != nil {
-		p.Rules.BeforePut(put)
-	}
-}
-
-// PutDefault sends a property the API requires in every request when the
-// request omits it (absent or null) and When holds for the request: the
-// remote value on update, so an existing resource keeps its setting, else
-// Value. Missing objects on the way are created. An empty When always holds.
-type PutDefault struct {
-	Path  string
-	Value any
-	When  Condition
-}
-
-// StripRule deletes Path from the request body when When holds for it.
-type StripRule struct {
-	Path string
-	When Condition
-}
-
-// RemoteDocument returns the RemotePaths and ForceNew values of remote, the
-// resource as GET returns it, for azapi_resource to keep until the next plan.
-// It returns nil when the plugin declares neither.
+// RemoteDocument returns the values of remote, the resource as GET returns
+// it, at the paths the plan-time rules read on Azure's side: RemotePaths,
+// ForceNew, Transitions, Retired and the paths requirement conditions read.
+// azapi_resource keeps them until the next plan as Diff.Remote. It returns nil
+// when the rules read no such path.
 func (p *Plugin) RemoteDocument(remote any) map[string]any {
 	if len(p.remote) == 0 {
 		return nil
@@ -284,7 +261,7 @@ func (p *Plugin) RemoteDocument(remote any) map[string]any {
 // utils.UpdateJsonOption.
 func (p *Plugin) Equivalent(at string, config, remote any) bool {
 	eq, ok := p.equivalent[at]
-	return ok && eq(config, remote)
+	return ok && eq.fn(config, remote)
 }
 
 // ListKeys returns Rules.ListKeys keyed by paths without array markers, the

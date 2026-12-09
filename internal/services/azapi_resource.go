@@ -89,6 +89,7 @@ type AzapiResourceModel struct {
 	DeleteQueryParameters         types.Map        `tfsdk:"delete_query_parameters" skip_on:"update"`
 	ReadHeaders                   types.Map        `tfsdk:"read_headers" skip_on:"update"`
 	ReadQueryParameters           types.Map        `tfsdk:"read_query_parameters" skip_on:"update"`
+	ResourcePlugin                types.String     `tfsdk:"resource_plugin" skip_on:"update"`
 }
 
 // AzapiResourceIdentityModel represents the identity data for importing a resource
@@ -121,6 +122,7 @@ func NewDefaultAzapiResourceModel() AzapiResourceModel {
 		Retry:                         retry.RetryValue{},
 		SchemaValidationEnabled:       types.BoolValue(true),
 		Tags:                          types.MapNull(types.StringType),
+		ResourcePlugin:                types.StringNull(),
 		Timeouts: timeouts.Value{
 			Object: types.ObjectNull(map[string]attr.Type{
 				"create": types.StringType,
@@ -358,6 +360,14 @@ func (r *AzapiResource) Schema(ctx context.Context, _ resource.SchemaRequest, re
 				MarkdownDescription: docstrings.SchemaValidationEnabled(),
 			},
 
+			"resource_plugin": schema.StringAttribute{
+				Optional: true,
+				Validators: []validator.String{
+					stringvalidator.OneOf(string(plugins.ModeInherit), string(plugins.ModeOff), string(plugins.ModeFull)),
+				},
+				MarkdownDescription: docstrings.ResourcePlugin(),
+			},
+
 			"output": schema.DynamicAttribute{
 				Computed:            true,
 				MarkdownDescription: docstrings.Output("azapi_resource"),
@@ -538,14 +548,14 @@ func (r *AzapiResource) ValidateConfig(ctx context.Context, request resource.Val
 		if err := schemaValidate(config); err != nil {
 			response.Diagnostics.AddError("Invalid configuration", err.Error())
 		}
-		if p := r.resourcePlugin(resourceType); p != nil {
+		if a := r.activePlugin(resourceType, config.ResourcePlugin); a != nil {
 			// Validate the name the resource will get, including default naming.
 			model := *config
 			model.Name, _ = r.nameWithDefaultNaming(config.Name)
-			if doc, ok := pluginDocument(&model, config.Body); ok {
+			if doc, ok := pluginDocument(&model, config.Body, config.SensitiveBody); ok {
 				azureResourceType, apiVersion, _ := utils.GetAzureResourceTypeApiVersion(resourceType)
 				def, _ := azure.GetResourceDefinition(azureResourceType, apiVersion)
-				addPluginFindings(&response.Diagnostics, p, p.Validate(doc, def))
+				addPluginFindings(&response.Diagnostics, a, a.Validate(doc, def))
 			}
 		}
 	}
@@ -694,9 +704,15 @@ func (r *AzapiResource) ModifyPlan(ctx context.Context, request resource.ModifyP
 			}
 			option.IgnoreOtherItemsInList = m
 		}
-		remoteBody := utils.UpdateObject(configBody, responseBody, withPluginDrift(option, r.resourcePlugin(plan.Type.ValueString())))
-		// suppress the change if the remote body is equal to the config body
-		if reflect.DeepEqual(remoteBody, configBody) {
+		a := r.activePlugin(plan.Type.ValueString(), config.ResourcePlugin)
+		remoteBody := utils.UpdateObject(configBody, responseBody, withPluginDrift(option, a))
+		clears, diags := pluginClearsOnUpdate(ctx, request.Private, a, configBody, responseBody)
+		if response.Diagnostics.Append(diags...); response.Diagnostics.HasError() {
+			return
+		}
+		// suppress the change if the remote body is equal to the config body,
+		// unless a resource plugin rule clears a removed property
+		if !clears && reflect.DeepEqual(remoteBody, configBody) {
 			plan.Body = state.Body
 			plan.Type = state.Type
 		}
@@ -788,30 +804,10 @@ func (r *AzapiResource) ModifyPlan(ctx context.Context, request resource.ModifyP
 		}
 	}
 
-	if p := r.resourcePlugin(plan.Type.ValueString()); p != nil {
-		// The type alone decides this, so it does not wait for a known body.
-		if p.Rules.Unsupported != "" {
-			addPluginFindings(&response.Diagnostics, p, []plugins.Finding{{Path: "type", Message: p.Rules.Unsupported}})
-			if response.Diagnostics.HasError() {
-				return
-			}
-		}
-		if planned, ok := pluginDocument(plan, plan.Body); ok {
-			d := plugins.Diff{Planned: planned}
-			if state != nil {
-				d.Prior, _ = pluginDocument(state, state.Body)
-				remote, diags := pluginRemote(ctx, request.Private)
-				if response.Diagnostics.Append(diags...); response.Diagnostics.HasError() {
-					return
-				}
-				d.Remote = remote
-			}
-			result := p.PlanDiff(d)
-			addPluginFindings(&response.Diagnostics, p, result.Findings)
-			addPluginReplacements(&response.Diagnostics, &response.RequiresReplace, p, result.Replace)
-			if response.Diagnostics.HasError() {
-				return
-			}
+	if a := r.activePlugin(plan.Type.ValueString(), config.ResourcePlugin); a != nil {
+		pluginPlanDiff(ctx, &response.Diagnostics, &response.RequiresReplace, request.Private, a, config, plan, state, ignoreBodyChanges)
+		if response.Diagnostics.HasError() {
+			return
 		}
 	}
 
@@ -975,10 +971,14 @@ func (r *AzapiResource) CreateUpdate(ctx context.Context, requestConfig tfsdk.Co
 		defer locks.UnlockByID(lockId)
 	}
 
-	plugin := r.resourcePlugin(plan.Type.ValueString())
+	plugin := r.activePlugin(plan.Type.ValueString(), config.ResourcePlugin)
+	var owned []string
+	if plugin != nil && !isNewResource {
+		owned, _ = pluginOwned(ctx, privateData)
+	}
 	ignoreBodyChanges := common.AsStringList(config.IgnoreBodyChanges)
 	var existing interface{}
-	if !isNewResource && (len(ignoreBodyChanges) != 0 || (plugin != nil && plugin.PutNeedsRemote())) {
+	if !isNewResource && (len(ignoreBodyChanges) != 0 || (plugin != nil && plugin.PutNeedsRemote(body, owned))) {
 		requestOptions := clients.RequestOptions{
 			Headers:         common.AsMapOfString(plan.ReadHeaders),
 			QueryParameters: clients.NewQueryParameters(common.AsMapOfLists(plan.ReadQueryParameters)),
@@ -1016,11 +1016,17 @@ func (r *AzapiResource) CreateUpdate(ctx context.Context, requestConfig tfsdk.Co
 	}
 
 	if plugin != nil {
-		put := plugins.Put{Body: body, Update: !isNewResource}
-		if !isNewResource && plugin.PutNeedsRemote() {
-			put.Remote, _ = existing.(map[string]interface{})
+		put := plugins.Put{Body: body, Update: !isNewResource, Owned: owned}
+		put.Remote, _ = existing.(map[string]interface{})
+		if id.ResourceDef != nil {
+			put.Writable = func(doc map[string]any) map[string]any {
+				out, _ := (*id.ResourceDef).GetWriteOnly(utils.NormalizeObject(doc)).(map[string]any)
+				return out
+			}
 		}
-		plugin.PreparePut(&put)
+		for _, edit := range plugin.PreparePut(&put) {
+			tflog.Info(ctx, fmt.Sprintf("resource plugin rule %s: `%s` %s", edit.Rule, edit.Path, edit.Message))
+		}
 	}
 
 	// create/update the resource
@@ -1093,6 +1099,7 @@ func (r *AzapiResource) CreateUpdate(ctx context.Context, requestConfig tfsdk.Co
 					}
 				}
 				diagnostics.Append(responseState.Set(recoveryCtx, plan)...)
+				diagnostics.Append(setPluginPrivate(recoveryCtx, privateData, plugin, config, plan, responseBody)...)
 			}
 		}
 		diagnostics.AddError("Failed to create/update resource", fmt.Errorf("creating/updating %s: %+v", id, err).Error())
@@ -1154,7 +1161,7 @@ func (r *AzapiResource) CreateUpdate(ctx context.Context, requestConfig tfsdk.Co
 	}
 	diagnostics.Append(responseState.Set(ctx, plan)...)
 	diagnostics.Append(ignoreBodyChangesPrivateMgr.Set(ctx, privateData, common.AsStringList(config.IgnoreBodyChanges))...)
-	diagnostics.Append(setPluginRemote(ctx, privateData, plugin, responseBody)...)
+	diagnostics.Append(setPluginPrivate(ctx, privateData, plugin, config, plan, responseBody)...)
 
 	if plan.SensitiveBodyVersion.IsNull() {
 		writeOnlyBytes, err := dynamic.ToJSON(config.SensitiveBody)
@@ -1213,9 +1220,15 @@ func (r *AzapiResource) Read(ctx context.Context, request resource.ReadRequest, 
 		response.Diagnostics.AddError("Failed to retrieve resource", fmt.Errorf("reading %s: %+v", id, err).Error())
 		return
 	}
-	plugin := r.resourcePlugin(model.Type.ValueString())
+	plugin := r.activePlugin(model.Type.ValueString(), model.ResourcePlugin)
 	if response.Diagnostics.Append(setPluginRemote(ctx, response.Private, plugin, responseBody)...); response.Diagnostics.HasError() {
 		return
+	}
+	if plugin == nil {
+		// Ownership recorded while plugins ran does not outlive them.
+		if response.Diagnostics.Append(setPluginOwned(ctx, response.Private, nil, nil)...); response.Diagnostics.HasError() {
+			return
+		}
 	}
 
 	state := model

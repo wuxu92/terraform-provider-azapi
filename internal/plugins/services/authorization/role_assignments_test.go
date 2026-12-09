@@ -196,6 +196,12 @@ func TestRoleAssignmentPreparePutClearsRemovedProperties(t *testing.T) {
 			}},
 		},
 		{
+			"update keeps imported values the configuration never set",
+			map[string]any{"properties": map[string]any{"principalId": principalID}},
+			remote,
+			map[string]any{"properties": map[string]any{"principalId": principalID}},
+		},
+		{
 			"update keeps configured values",
 			map[string]any{"properties": map[string]any{
 				"description": "new", "condition": "@Resource[x] StringEquals 'new'", "conditionVersion": "2.0",
@@ -212,8 +218,13 @@ func TestRoleAssignmentPreparePutClearsRemovedProperties(t *testing.T) {
 			map[string]any{"properties": map[string]any{"principalId": principalID}},
 		},
 	}
+	owned := p.OwnedPaths(map[string]any{"properties": map[string]any{"description": "d", "condition": "c", "conditionVersion": "2.0"}})
 	for _, c := range cases {
-		p.PreparePut(&plugins.Put{Body: c.body, Update: c.remote != nil, Remote: c.remote})
+		put := plugins.Put{Body: c.body, Update: c.remote != nil, Remote: c.remote}
+		if c.name != "update keeps imported values the configuration never set" {
+			put.Owned = owned
+		}
+		p.PreparePut(&put, nil)
 		if !reflect.DeepEqual(c.body, c.want) {
 			t.Errorf("%s: body = %v, want %v", c.name, c.body, c.want)
 		}

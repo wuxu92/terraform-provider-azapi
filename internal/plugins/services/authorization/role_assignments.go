@@ -11,6 +11,7 @@ func RoleAssignments() plugins.Plugin {
 	return plugins.Plugin{
 		Type:     "Microsoft.Authorization/roleAssignments",
 		Versions: plugins.From("2020-04-01-preview"),
+		Previews: true,
 		Rules: plugins.Rules{
 			Validate: map[string][]plugins.Check{
 				"name":                        {plugins.UUID},
@@ -41,25 +42,16 @@ func RoleAssignments() plugins.Plugin {
 					Severity: plugins.Warning,
 				},
 			},
-			BeforePut: clearRemovedProperties,
+			// Advisory: these never run until the plugin is verified.
+			ClearOnRemove: []plugins.RequestRule{
+				{Path: "properties.description", Evidence: clearEvidence},
+				{Path: "properties.condition", Evidence: clearEvidence},
+				{Path: "properties.conditionVersion", Evidence: clearEvidence},
+			},
 		},
 	}
 }
 
-// clearablePaths are kept by an update that omits them, so clearing one needs
-// an explicit null.
-var clearablePaths = []string{
-	"properties.description",
-	"properties.condition",
-	"properties.conditionVersion",
-}
-
-// clearRemovedProperties sends null for clearable properties removed from the
-// configuration.
-func clearRemovedProperties(put *plugins.Put) {
-	for _, path := range clearablePaths {
-		if remote, _ := plugins.Value(put.Remote, path); remote != nil {
-			plugins.SetIfAbsent(put.Body, path, nil)
-		}
-	}
-}
+// clearEvidence is not live evidence: the azapi_role_assignment typed
+// resource sends null for these when they are removed.
+const clearEvidence = "not confirmed live; the azapi_role_assignment typed resource sends null to clear it"

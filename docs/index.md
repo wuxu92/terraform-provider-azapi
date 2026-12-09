@@ -103,7 +103,6 @@ provider "azapi" {
 - `disable_instance_discovery` (Boolean) Disables Instance Discovery, which validates that the Authority is valid and known by the Microsoft Entra instance metadata service at `https://login.microsoft.com` before authenticating. This should only be enabled when the configured authority is known to be valid and trustworthy - such as when running against Azure Stack or when `environment` is set to `custom`. This can also be specified via the `ARM_DISABLE_INSTANCE_DISCOVERY` environment variable. Defaults to `false`.
 - `disable_terraform_partner_id` (Boolean) Disable sending the Terraform Partner ID if a custom `partner_id` isn't specified, which allows Microsoft to better understand the usage of Terraform. The Partner ID does not give HashiCorp any direct access to usage information. This can also be sourced from the `ARM_DISABLE_TERRAFORM_PARTNER_ID` environment variable. Defaults to `false`.
 - `enable_preflight` (Boolean) Enable Preflight Validation. The default is false. When set to true, the provider will use Preflight to do static validation before really deploying a new resource. When set to false, the provider will disable this validation. This can also be sourced from the `ARM_ENABLE_PREFLIGHT` Environment Variable.
-- `enable_resource_plugins` (Boolean) Enable resource plugins for `azapi_resource`. The default is `false`. When set to `true`, `azapi_resource` applies curated rules for the resource types the provider has plugins for: plan-time validation of `body`, plan-time checks for changes the API rejects, and request adjustments the API requires. This can also be sourced from the `ARM_ENABLE_RESOURCE_PLUGINS` Environment Variable. See [Feature: Resource Plugins](guides/feature_resource_plugins.html) to learn more.
 - `endpoint` (List of Object) The Azure API Endpoint Configuration. See [below for nested schema](#nested--endpoint).
 
 	-> List must contain at most 1 elements.
@@ -121,6 +120,7 @@ provider "azapi" {
 
 	-> Value must satisfy at least one of the validations: ensure this in UUID format + string length must be at most 0.
 - `preserve_resource_id_casing` (Boolean) Preserve the existing casing of the resource ID in state. The default is false. When set to true, if the resource ID the provider would write back to state differs from the value already in state only by casing, the existing casing is kept. This is useful when consumers of the resource ID (or the `azapi_resource` identity) require a specific casing that the Azure API may not preserve. This only affects the `id` (and `resource_id`) attributes; other properties are unaffected. This can also be sourced from the `ARM_PRESERVE_RESOURCE_ID_CASING` Environment Variable.
+- `resource_plugins` (Object) Resource plugins for `azapi_resource`: curated rules for the resource types the provider has plugins for. See [Feature: Resource Plugins](guides/feature_resource_plugins.html) to learn more. See [below for nested schema](#nested--resource_plugins).
 - `skip_provider_registration` (Boolean) Should the Provider skip registering the Resource Providers it supports? This can also be sourced from the `ARM_SKIP_PROVIDER_REGISTRATION` Environment Variable. Defaults to `false`.
 - `subscription_id` (String) The Subscription ID which should be used. This can also be sourced from the `ARM_SUBSCRIPTION_ID` Environment Variable.
 - `tenant_id` (String) The Tenant ID should be used. This can also be sourced from the `ARM_TENANT_ID` Environment Variable.
@@ -137,3 +137,11 @@ Optional:
 - `active_directory_authority_host` (String) The Azure Active Directory login endpoint to use. This can also be sourced from the `ARM_ACTIVE_DIRECTORY_AUTHORITY_HOST` Environment Variable. Defaults to `https://login.microsoftonline.com/` for public cloud.
 - `resource_manager_audience` (String) The resource ID to obtain AD tokens for. This can also be sourced from the `ARM_RESOURCE_MANAGER_AUDIENCE` Environment Variable. Defaults to `https://management.core.windows.net/` for public cloud.
 - `resource_manager_endpoint` (String) The Azure Resource Manager endpoint to use. This can also be sourced from the `ARM_RESOURCE_MANAGER_ENDPOINT` Environment Variable. Defaults to `https://management.azure.com/` for public cloud.
+<a id="nested--resource_plugins"></a>
+### Nested Schema for `resource_plugins`
+
+Optional:
+
+- `allowed_effects` (Map of List of String) The effects beyond diagnostics that resources of each type may opt into with `resource_plugin = "full"`, keyed by resource type, e.g. `{ "Microsoft.Storage/storageAccounts" = ["replace", "request"] }`. Possible effects are `replace`, `request`, `drift`. A type that is not listed gets diagnostics only.
+- `disabled_rules` (Map of List of String) The IDs of rules that never run, keyed by resource type. Every finding names the ID of its rule.
+- `enabled` (Boolean) Enable resource plugins. The default is `false`. When enabled, `azapi_resource` reports plan-time diagnostics for `name` and `body`; a resource must also set `resource_plugin = "full"` for the effects listed in `allowed_effects` to apply. This can also be sourced from the `ARM_ENABLE_RESOURCE_PLUGINS` Environment Variable.

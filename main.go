@@ -17,6 +17,8 @@ import (
 
 // Generate provider docs (provider/resource/data source/function/etc.):
 //go:generate go run ./internal/tools/gendoc
+// Generate the resource plugins rule reference:
+//go:generate go run ./internal/tools/genplugindocs
 // Generate example docs:
 //go:generate go run ./tools/generator-example-doc/main.go -input-dir=./examples/ -output-dir=./docs/resources
 

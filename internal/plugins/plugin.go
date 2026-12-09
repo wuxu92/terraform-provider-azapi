@@ -1,17 +1,19 @@
 // Package plugins attaches curated, per-ARM-type knowledge to azapi_resource:
 // plan-time validation, replacement decisions, plan-time checks over prior,
-// planned and remote values, request shaping before a PUT, and drift
+// planned and remote values, request adjustments before a PUT, and drift
 // equivalence when reading the resource.
 //
 // A plugin declares rules for one ARM resource type over a range of API
 // versions. Rules address values by ARM JSON path and run on plain JSON
 // documents (map[string]any); they never see Terraform framework types, so each
 // rule is testable as a pure function. The azapi_resource adapter in
-// internal/services owns the mapping between Terraform values and documents.
+// internal/services owns the mapping between Terraform values and documents,
+// and Policy and Activate decide which rule effects apply to a resource.
 package plugins
 
 import (
 	"fmt"
+	"hash/fnv"
 	"regexp"
 	"slices"
 	"sort"
@@ -26,12 +28,18 @@ type Plugin struct {
 	// Versions selects the API versions the plugin covers. Rules hold for all
 	// of them.
 	Versions VersionRange
-	// Enforce reports Error findings as errors. When false they surface as
-	// warnings, so validation rules can ship before acceptance evidence
-	// exists for the type. Warning findings, replacement, request shaping and
-	// drift equivalence apply in both modes.
+	// Previews includes the prerelease API versions in Versions, e.g.
+	// 2024-01-01-preview. Without it, the plugin covers stable versions only.
+	Previews bool
+	// Enforce marks a verified plugin: the API behavior its rules predict was
+	// confirmed live, up to VerifiedThrough. Only an enforced plugin reports
+	// Error findings as errors, and only an enforced plugin's replacement,
+	// request and drift rules can take effect (see Activate).
 	Enforce bool
-	Rules   Rules
+	// VerifiedThrough is the newest API version the rules were confirmed
+	// with. Required with Enforce; for later versions the plugin is advisory.
+	VerifiedThrough string
+	Rules           Rules
 	// Versioned lists rules that hold for part of Versions only, e.g. for a
 	// property added in a later API version, or a behavior that ended. The
 	// rules for an API version are Rules plus every set whose range contains
@@ -39,25 +47,29 @@ type Plugin struct {
 	Versioned []VersionedRules
 
 	// Compiled by NewRegistry.
-	validate    []validateRule
-	forceNew    []path
-	transitions []transitionRule
-	retired     []retirementRule
-	remote      []path
-	putDefaults []putDefault
-	keepRemote  []path
-	createOnly  []path
-	strip       []stripRule
-	equivalent  map[string]Equivalence
-	listKeys    map[string]string
-	refs        []rulePath
+	validate         []validateRule
+	forceNew         []path
+	transitions      []transitionRule
+	retired          []retirementRule
+	remote           []path
+	preserveChildren []requestRule
+	resendImmutable  []requestRule
+	omitOnUpdate     []requestRule
+	clearOnRemove    []requestRule
+	requiredOnCreate []requiredRule
+	equivalent       map[string]equivalentRule
+	listKeys         map[string]string
+	listKeyIDs       map[string]string
+	refs             []rulePath
+	infos            []RuleInfo
+	revision         string
 }
 
 // Rules is the knowledge a plugin carries. Every path, including the paths
 // conditions and message placeholders read, is an ARM JSON path (see path.go)
 // and must resolve in the bicep definition of every API version the rules
-// apply to; the catalog test enforces this. Paths inside CustomizeDiff
-// and BeforePut are not checked.
+// apply to; the catalog test enforces this. Paths inside CustomizeDiff are not
+// checked.
 type Rules struct {
 	// Unsupported, when set, is reported at `type` in every plan of the type:
 	// azapi_resource cannot manage it, e.g. because the API has no GET for it.
@@ -71,14 +83,11 @@ type Rules struct {
 	// known, non-null value at that path.
 	Deprecated map[string]string
 	// Defaults maps a path to the value Azure assumes when the property is
-	// omitted. Value conditions read it for a property that the planned,
-	// remote and prior documents all lack, and ForceNew compares with it when
-	// the prior and remote documents lack the property. Array markers are not
-	// allowed.
+	// omitted: the value Azure has when the remote values lack the property
+	// (see Diff). Array markers are not allowed.
 	Defaults map[string]any
 	// ForceNew lists paths whose planned change requires replacing the
-	// resource. Their remote values are kept like RemotePaths. Array markers
-	// are not allowed.
+	// resource. Array markers are not allowed.
 	ForceNew []string
 	// Requirements are property combinations the API refuses whatever the
 	// prior state, checked in order against the planned document.
@@ -92,27 +101,35 @@ type Rules struct {
 	Retired []Retirement
 	// CustomizeDiff decides plan-time outcomes that the declarative rules
 	// cannot express.
-	CustomizeDiff func(Diff) DiffResult
-	// RemotePaths lists the paths whose remote values azapi_resource keeps
-	// from the last read for plan time, as Diff.Remote. Array markers are not
-	// allowed.
+	CustomizeDiff []CustomRule
+	// RemotePaths lists more paths whose remote values azapi_resource keeps
+	// from the last read for Diff.Remote, for CustomizeDiff. The paths the
+	// declarative rules read are kept without being listed. Array markers are
+	// not allowed.
 	RemotePaths []string
-	// PutDefaults send properties the API requires in every request when the
-	// request omits them, in order. Array markers are not allowed.
-	PutDefaults []PutDefault
-	// KeepRemote lists paths an update request copies from the remote
-	// resource when the request has the parent object but omits the property.
-	// Array markers are not allowed.
-	KeepRemote []string
-	// CreateOnly lists paths an update request omits: properties the API
-	// applies only when it creates the resource. Array markers are not
+	// PreserveChildren lists properties an update request copies from Azure
+	// when it omits them, e.g. child resources the API deletes when a PUT
+	// omits them. Missing objects on the way are created, and only writable
+	// properties are copied. Array markers are not allowed.
+	PreserveChildren []RequestRule
+	// ResendImmutable lists ForceNew properties an update request copies from
+	// Azure when it has their parent object but omits them, because the API
+	// rejects an update of the parent without them. Array markers are not
 	// allowed.
-	CreateOnly []string
-	// Strip deletes properties from the request when their condition holds
-	// for it.
-	Strip []StripRule
-	// BeforePut adjusts the request body after the declarative request rules.
-	BeforePut func(*Put)
+	ResendImmutable []RequestRule
+	// OmitOnUpdate lists properties an update request omits: the API applies
+	// them only when it creates the resource and mishandles them on update.
+	// The configured value stays in the plan and state. Array markers are not
+	// allowed.
+	OmitOnUpdate []RequestRule
+	// ClearOnRemove lists properties an update keeps when the request omits
+	// them, so removing one from the configuration sends null to clear it.
+	// Only a value the configuration set is cleared (see OwnedPaths). Array
+	// markers are not allowed.
+	ClearOnRemove []RequestRule
+	// RequiredOnCreate lists properties a create request must carry although
+	// the API definition marks them optional. Array markers are not allowed.
+	RequiredOnCreate []RequiredValue
 	// Equivalent maps a path to the Equivalence that decides whether a remote
 	// value differs from the configured value only in how it is written.
 	Equivalent map[string]Equivalence
@@ -121,13 +138,66 @@ type Rules struct {
 	ListKeys map[string]string
 }
 
-type validateRule struct {
-	raw      string
-	path     path
-	checks   []Check
+// CustomRule is a plan-time rule in Go, for outcomes the declarative rules
+// cannot express. Check returns Findings for plans the API will reject, and
+// Replace for changes it cannot apply in place; their Rule is set to ID.
+type CustomRule struct {
+	// ID is the rule ID, unique within the plugin.
+	ID string
+	// Path is the path the rule's findings are at, for the docs.
+	Path string
+	// Summary describes the rule, for the docs.
+	Summary string
+	// Replace reports that Check may plan replacements.
+	Replace bool
+	Check   func(Diff) DiffResult
+}
+
+// Effect is what a rule does to a resource. Policy allows the effects other
+// than EffectDiagnostics per resource type.
+type Effect string
+
+const (
+	// EffectDiagnostics rules report findings at plan time.
+	EffectDiagnostics Effect = "diagnostics"
+	// EffectReplace rules plan replacing the resource.
+	EffectReplace Effect = "replace"
+	// EffectRequest rules change the request azapi_resource sends.
+	EffectRequest Effect = "request"
+	// EffectDrift rules keep the configured value in state where Azure
+	// writes it differently.
+	EffectDrift Effect = "drift"
+)
+
+// Effects lists every effect a policy can allow, in a fixed order.
+var Effects = []Effect{EffectReplace, EffectRequest, EffectDrift}
+
+// RuleInfo describes one rule of a plugin: its ID, which findings carry and
+// Policy.Disabled lists, its effect, the path it is about and a summary.
+type RuleInfo struct {
+	ID      string
+	Effect  Effect
+	Path    string
+	Summary string
+}
+
+type severityCheck struct {
+	check    Check
 	severity Severity
+}
+
+type validateRule struct {
+	id     string
+	raw    string
+	path   path
+	checks []severityCheck
 	// known is set when a check is KnownValues.
 	known bool
+}
+
+type equivalentRule struct {
+	id string
+	fn Equivalence
 }
 
 // rulePath is a path a rule reads, for the resolve gate.
@@ -136,14 +206,26 @@ type rulePath struct {
 	raw  string
 }
 
-type putDefault struct {
-	path path
-	PutDefault
+// RuleInfos returns the rules of p in declaration order of the Rules fields.
+func (p *Plugin) RuleInfos() []RuleInfo {
+	return p.infos
 }
 
-type stripRule struct {
-	path path
-	StripRule
+// Revision identifies the paths p keeps remote values for; a change in them
+// invalidates remote values kept by an earlier revision.
+func (p *Plugin) Revision() string {
+	return p.revision
+}
+
+// Verified reports whether p is enforced and was verified with apiVersion or a
+// later version: an earlier date, or the same version.
+func (p *Plugin) Verified(apiVersion string) bool {
+	if !p.Enforce {
+		return false
+	}
+	date, ok := versionDate(apiVersion)
+	through, _ := versionDate(p.VerifiedThrough)
+	return ok && (date < through || strings.EqualFold(apiVersion, p.VerifiedThrough))
 }
 
 func (p *Plugin) compile() error {
@@ -153,8 +235,27 @@ func (p *Plugin) compile() error {
 	if err := p.Versions.validate(); err != nil {
 		return err
 	}
+	switch {
+	case p.Enforce && p.VerifiedThrough == "":
+		return fmt.Errorf("an enforced plugin needs VerifiedThrough")
+	case !p.Enforce && p.VerifiedThrough != "":
+		return fmt.Errorf("VerifiedThrough is set, but the plugin is not enforced")
+	}
 	r := p.Rules
 	p.refs = nil
+	p.infos = nil
+	ids := map[string]bool{}
+	info := func(id string, effect Effect, at, summary string) error {
+		if id == "" || strings.ContainsAny(id, " \t\n") {
+			return fmt.Errorf("rule ID %q is empty or has spaces", id)
+		}
+		if ids[id] {
+			return fmt.Errorf("rule ID %q is used by more than one rule; set an ID to tell them apart", id)
+		}
+		ids[id] = true
+		p.infos = append(p.infos, RuleInfo{ID: id, Effect: effect, Path: at, Summary: summary})
+		return nil
+	}
 	// ref parses a path a rule reads and records it for the resolve gate.
 	ref := func(kind, raw string, each bool) (path, error) {
 		parse := parseFlatPath
@@ -168,25 +269,14 @@ func (p *Plugin) compile() error {
 		p.refs = append(p.refs, rulePath{kind: kind, raw: raw})
 		return parsed, nil
 	}
-	// flatRefs is ref for paths without array markers.
-	flatRefs := func(kind string, raws ...string) ([]path, error) {
-		out := make([]path, len(raws))
-		for i, raw := range raws {
-			parsed, err := ref(kind, raw, false)
-			if err != nil {
-				return nil, err
+	// remote collects the paths whose remote values are kept.
+	var remote []string
+	keep := func(raws ...string) {
+		for _, raw := range raws {
+			if !strings.HasPrefix(raw, ".") && !slices.Contains(remote, raw) {
+				remote = append(remote, raw)
 			}
-			out[i] = parsed
 		}
-		return out, nil
-	}
-	// conditionalRef is ref for the path of a request rule and the paths its
-	// condition reads.
-	conditionalRef := func(kind, raw string, when Condition) (path, error) {
-		if _, err := flatRefs(kind, when.paths...); err != nil {
-			return nil, err
-		}
-		return ref(kind, raw, false)
 	}
 	// flatKey returns raw without array markers, the key Equivalent and
 	// ListKeys are looked up by, and fails when another raw path has it.
@@ -198,8 +288,12 @@ func (p *Plugin) compile() error {
 		seen[key] = raw
 		return key, nil
 	}
-	var err error
 
+	if r.Unsupported != "" {
+		if err := info("unsupported", EffectDiagnostics, "type", r.Unsupported); err != nil {
+			return err
+		}
+	}
 	p.validate = nil
 	for _, raw := range sortedKeys(r.Validate) {
 		checks := r.Validate[raw]
@@ -210,10 +304,12 @@ func (p *Plugin) compile() error {
 		if err != nil {
 			return err
 		}
-		rule := validateRule{raw: raw, path: parsed, checks: checks}
+		rule := validateRule{id: "validate:" + raw, raw: raw, path: parsed}
 		for _, check := range checks {
+			sc := severityCheck{check: check}
 			if _, ok := check.(knownValues); ok {
 				rule.known = true
+				sc.severity = Warning
 			}
 			if nestsKnownValues(check) {
 				return fmt.Errorf("validate path %q: KnownValues must be a direct check, not inside All or Any", raw)
@@ -225,6 +321,10 @@ func (p *Plugin) compile() error {
 					}
 				}
 			}
+			rule.checks = append(rule.checks, sc)
+		}
+		if err := info(rule.id, EffectDiagnostics, raw, describeChecks(checks)); err != nil {
+			return err
 		}
 		p.validate = append(p.validate, rule)
 	}
@@ -236,26 +336,52 @@ func (p *Plugin) compile() error {
 		if err != nil {
 			return err
 		}
-		p.validate = append(p.validate, validateRule{raw: raw, path: parsed, checks: []Check{deprecation(r.Deprecated[raw])}, severity: Warning})
+		id := "deprecated:" + raw
+		if err := info(id, EffectDiagnostics, raw, r.Deprecated[raw]); err != nil {
+			return err
+		}
+		p.validate = append(p.validate, validateRule{id: id, raw: raw, path: parsed,
+			checks: []severityCheck{{check: deprecation(r.Deprecated[raw]), severity: Warning}}})
 	}
 	for _, raw := range sortedKeys(r.Defaults) {
 		if r.Defaults[raw] == nil {
 			return fmt.Errorf("defaults path %q has no value", raw)
 		}
+		if _, err := ref("defaults", raw, false); err != nil {
+			return err
+		}
 	}
-	if _, err := flatRefs("defaults", sortedKeys(r.Defaults)...); err != nil {
-		return err
-	}
-	if p.forceNew, err = flatRefs("force_new", r.ForceNew...); err != nil {
-		return err
+	p.forceNew = nil
+	for _, raw := range r.ForceNew {
+		parsed, err := ref("force_new", raw, false)
+		if err != nil {
+			return err
+		}
+		if err := info("force_new:"+raw, EffectReplace, raw, "cannot be changed in place, so a change replaces the resource"); err != nil {
+			return err
+		}
+		p.forceNew = append(p.forceNew, parsed)
+		keep(raw)
 	}
 	for i, req := range r.Requirements {
 		if err := req.validate(); err != nil {
 			return fmt.Errorf("requirement %d (%s): %w", i, req.Path, err)
 		}
+		severity := "error"
+		if req.Severity == Warning {
+			severity = "warning"
+		}
+		if err := info(req.ruleID(), EffectDiagnostics, req.Path, severity+": "+req.Message); err != nil {
+			return err
+		}
 		// validate has parsed every path; record them for the resolve gate.
 		for _, raw := range req.gatePaths() {
 			p.refs = append(p.refs, rulePath{kind: "requirement", raw: raw})
+		}
+		keep(req.When.Paths()...)
+		keep(req.Then.Paths()...)
+		for _, m := range placeholder.FindAllStringSubmatch(req.Message, -1) {
+			keep(m[1])
 		}
 	}
 	p.transitions = nil
@@ -268,12 +394,24 @@ func (p *Plugin) compile() error {
 		if err != nil {
 			return err
 		}
+		effect := EffectDiagnostics
+		var messages []string
 		for i, t := range transitions {
 			if err := t.validate(); err != nil {
 				return fmt.Errorf("transition %d of %q: %w", i, raw, err)
 			}
+			if t.Outcome == Replace {
+				effect = EffectReplace
+			}
+			if t.Message != "" {
+				messages = append(messages, t.Message)
+			}
+		}
+		if err := info("transition:"+raw, effect, raw, strings.Join(messages, "; ")); err != nil {
+			return err
 		}
 		p.transitions = append(p.transitions, transitionRule{raw: raw, path: parsed, transitions: transitions})
+		keep(raw)
 	}
 	p.retired = nil
 	for i, ret := range r.Retired {
@@ -284,44 +422,94 @@ func (p *Plugin) compile() error {
 		if err != nil {
 			return err
 		}
+		summary := fmt.Sprintf("%s retired: %s", strings.Join(ret.Values, ", "), ret.Message)
+		if ret.Since != "" {
+			summary = fmt.Sprintf("%s retired from %s: %s", strings.Join(ret.Values, ", "), ret.Since, ret.Message)
+		}
+		if err := info("retired:"+ret.Path, EffectDiagnostics, ret.Path, summary); err != nil {
+			return err
+		}
 		p.retired = append(p.retired, retirementRule{path: parsed, Retirement: ret})
+		keep(ret.Path)
 	}
-	if p.remote, err = flatRefs("remote_paths", r.RemotePaths...); err != nil {
+	for _, c := range r.CustomizeDiff {
+		if c.Check == nil {
+			return fmt.Errorf("customize_diff %q has no Check", c.ID)
+		}
+		effect := EffectDiagnostics
+		if c.Replace {
+			effect = EffectReplace
+		}
+		if err := info(c.ID, effect, c.Path, c.Summary); err != nil {
+			return err
+		}
+	}
+	for _, raw := range r.RemotePaths {
+		if _, err := ref("remote_paths", raw, false); err != nil {
+			return err
+		}
+		keep(raw)
+	}
+	requests := func(kind, summary string, rules []RequestRule) ([]requestRule, error) {
+		out := make([]requestRule, 0, len(rules))
+		for _, rule := range rules {
+			if rule.Evidence == "" {
+				return nil, fmt.Errorf("%s path %q has no Evidence", kind, rule.Path)
+			}
+			parsed, err := ref(kind, rule.Path, false)
+			if err != nil {
+				return nil, err
+			}
+			id := kind + ":" + rule.Path
+			if err := info(id, EffectRequest, rule.Path, summary); err != nil {
+				return nil, err
+			}
+			out = append(out, requestRule{id: id, path: parsed, RequestRule: rule})
+		}
+		return out, nil
+	}
+	var err error
+	if p.preserveChildren, err = requests("preserve_children", "an update that omits it resends the value Azure has", r.PreserveChildren); err != nil {
 		return err
 	}
-	// ForceNew reads the remote value when the prior state lacks the
-	// property, so its paths are kept with the remote values too.
-	for i, raw := range r.ForceNew {
-		if !slices.Contains(r.RemotePaths, raw) {
-			p.remote = append(p.remote, p.forceNew[i])
+	if p.resendImmutable, err = requests("resend_immutable", "an update that sends its parent object but omits it resends the value Azure has", r.ResendImmutable); err != nil {
+		return err
+	}
+	for _, rule := range r.ResendImmutable {
+		if !slices.Contains(r.ForceNew, rule.Path) {
+			return fmt.Errorf("resend_immutable path %q is not in ForceNew", rule.Path)
 		}
 	}
-	p.putDefaults = make([]putDefault, len(r.PutDefaults))
-	for i, d := range r.PutDefaults {
-		if d.Value == nil {
-			return fmt.Errorf("put_defaults path %q has no value", d.Path)
+	if p.omitOnUpdate, err = requests("omit_on_update", "is sent only on create", r.OmitOnUpdate); err != nil {
+		return err
+	}
+	if p.clearOnRemove, err = requests("clear_on_remove", "removing it from the configuration sends null to clear it", r.ClearOnRemove); err != nil {
+		return err
+	}
+	p.requiredOnCreate = nil
+	for _, rule := range r.RequiredOnCreate {
+		switch {
+		case rule.Value == nil:
+			return fmt.Errorf("required_on_create path %q has no value", rule.Path)
+		case rule.Evidence == "" || rule.Upstream == "":
+			return fmt.Errorf("required_on_create path %q needs Evidence and Upstream", rule.Path)
 		}
-		parsed, err := conditionalRef("put_defaults", d.Path, d.When)
+		for _, raw := range rule.When.Paths() {
+			if _, err := ref("required_on_create", raw, false); err != nil {
+				return err
+			}
+		}
+		parsed, err := ref("required_on_create", rule.Path, false)
 		if err != nil {
 			return err
 		}
-		p.putDefaults[i] = putDefault{path: parsed, PutDefault: d}
-	}
-	if p.keepRemote, err = flatRefs("keep_remote", r.KeepRemote...); err != nil {
-		return err
-	}
-	if p.createOnly, err = flatRefs("create_only", r.CreateOnly...); err != nil {
-		return err
-	}
-	p.strip = make([]stripRule, len(r.Strip))
-	for i, s := range r.Strip {
-		parsed, err := conditionalRef("strip", s.Path, s.When)
-		if err != nil {
+		id := "required_on_create:" + rule.Path
+		if err := info(id, EffectRequest, rule.Path, "a create request that omits it sends "+display(jsonValue(rule.Value))); err != nil {
 			return err
 		}
-		p.strip[i] = stripRule{path: parsed, StripRule: s}
+		p.requiredOnCreate = append(p.requiredOnCreate, requiredRule{id: id, path: parsed, RequiredValue: rule})
 	}
-	p.equivalent = make(map[string]Equivalence, len(r.Equivalent))
+	p.equivalent = make(map[string]equivalentRule, len(r.Equivalent))
 	seen := make(map[string]string, len(r.Equivalent))
 	for _, raw := range sortedKeys(r.Equivalent) {
 		if r.Equivalent[raw] == nil {
@@ -334,9 +522,14 @@ func (p *Plugin) compile() error {
 		if err != nil {
 			return err
 		}
-		p.equivalent[key] = r.Equivalent[raw]
+		id := "equivalent:" + raw
+		if err := info(id, EffectDrift, raw, "a remote value written differently counts as the configured value"); err != nil {
+			return err
+		}
+		p.equivalent[key] = equivalentRule{id: id, fn: r.Equivalent[raw]}
 	}
 	p.listKeys = make(map[string]string, len(r.ListKeys))
+	p.listKeyIDs = make(map[string]string, len(r.ListKeys))
 	seen = make(map[string]string, len(r.ListKeys))
 	for _, raw := range sortedKeys(r.ListKeys) {
 		if _, err := ref("list_keys", raw+"[]", true); err != nil {
@@ -351,8 +544,26 @@ func (p *Plugin) compile() error {
 		if err != nil {
 			return err
 		}
+		id := "list_keys:" + raw
+		if err := info(id, EffectDrift, raw, "items match by "+r.ListKeys[raw]); err != nil {
+			return err
+		}
 		p.listKeys[key] = r.ListKeys[raw]
+		p.listKeyIDs[key] = id
 	}
+	p.remote = make([]path, len(remote))
+	for i, raw := range remote {
+		// Every collected path was parsed above.
+		p.remote[i], _ = parseFlatPath(raw)
+	}
+	h := fnv.New64a()
+	fmt.Fprintf(h, "%s\n%s\n", strings.ToLower(p.Type), p.Versions)
+	sorted := slices.Clone(remote)
+	slices.Sort(sorted)
+	for _, raw := range sorted {
+		fmt.Fprintln(h, raw)
+	}
+	p.revision = fmt.Sprintf("%016x", h.Sum64())
 	return nil
 }
 
@@ -367,7 +578,8 @@ func sortedKeys[V any](m map[string]V) []string {
 
 // VersionRange selects API versions by date. From is inclusive; Until is
 // exclusive, and an empty Until keeps the range open for versions added to the
-// embedded index later. A preview version belongs to the range its date falls in.
+// embedded index later. Whether prerelease versions are included is up to the
+// plugin (see Plugin.Previews).
 type VersionRange struct {
 	From  string
 	Until string
@@ -378,7 +590,7 @@ func From(version string) VersionRange {
 	return VersionRange{From: version}
 }
 
-// Contains reports whether apiVersion falls inside the range.
+// Contains reports whether apiVersion falls inside the range by its date.
 func (r VersionRange) Contains(apiVersion string) bool {
 	date, ok := versionDate(apiVersion)
 	if !ok {
@@ -446,6 +658,19 @@ func versionDate(version string) (string, bool) {
 	return version[:10], true
 }
 
+// IsPrerelease reports whether apiVersion has a suffix after its date, e.g.
+// 2024-01-01-preview.
+func IsPrerelease(apiVersion string) bool {
+	_, ok := versionDate(apiVersion)
+	return ok && len(apiVersion) > 10
+}
+
+// Covers reports whether p applies to apiVersion: inside Versions, and stable
+// unless p includes previews.
+func (p *Plugin) Covers(apiVersion string) bool {
+	return p.Versions.Contains(apiVersion) && (p.Previews || !IsPrerelease(apiVersion))
+}
+
 // Registry indexes plugins by ARM type for lookup by type and API version.
 type Registry struct {
 	byType map[string][]*Plugin
@@ -493,11 +718,29 @@ func MustNewRegistry(plugins ...Plugin) *Registry {
 // Lookup returns the plugin for an ARM type and API version, or nil.
 func (r *Registry) Lookup(resourceType, apiVersion string) *Plugin {
 	for _, p := range r.byType[strings.ToLower(resourceType)] {
-		if p.Versions.Contains(apiVersion) {
+		if p.Covers(apiVersion) {
 			return p
 		}
 	}
 	return nil
+}
+
+// HasType reports whether a plugin covers resourceType in any API version.
+func (r *Registry) HasType(resourceType string) bool {
+	return len(r.byType[strings.ToLower(resourceType)]) != 0
+}
+
+// HasRule reports whether a plugin of resourceType has a rule with id in any
+// API version.
+func (r *Registry) HasRule(resourceType, id string) bool {
+	for _, p := range r.byType[strings.ToLower(resourceType)] {
+		for _, info := range p.infos {
+			if info.ID == id {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Plugins returns every registered plugin ordered by type, then range start.

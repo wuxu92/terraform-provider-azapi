@@ -174,7 +174,8 @@ func MaxPrefix(bits int) IPOption {
 	return func(o *ipOptions) { o.maxPrefix = bits }
 }
 
-// PublicOnly rejects private (RFC 1918) addresses and blocks.
+// PublicOnly rejects private (RFC 1918) addresses and blocks. Other special
+// ranges, e.g. loopback, are not rejected.
 func PublicOnly() IPOption {
 	return func(o *ipOptions) { o.publicOnly = true }
 }
@@ -195,7 +196,7 @@ func IPv4OrCIDR(opts ...IPOption) Check {
 			return fmt.Errorf("must have a prefix of /%d or shorter, got %q", o.maxPrefix, s)
 		}
 		if o.publicOnly && addr.IsPrivate() {
-			return fmt.Errorf("must be a public IP address, got %q", s)
+			return fmt.Errorf("must not be a private (RFC 1918) address, got %q", s)
 		}
 		return nil
 	})
@@ -592,4 +593,39 @@ func asList(v any) ([]any, error) {
 		return nil, fmt.Errorf("must be a list, got %s", describe(v))
 	}
 	return list, nil
+}
+
+// describeChecks summarizes checks for the docs. Checks built from functions
+// have no description, so only their presence is reported.
+func describeChecks(checks []Check) string {
+	parts := make([]string, 0, len(checks))
+	for _, c := range checks {
+		parts = append(parts, describeCheck(c))
+	}
+	return strings.Join(slices.Compact(parts), "; ")
+}
+
+func describeCheck(c Check) string {
+	switch c := c.(type) {
+	case knownValues:
+		if c.sep != "" {
+			return fmt.Sprintf("warns on %q-separated values the API definition does not list", c.sep)
+		}
+		return "warns on values the API definition does not list"
+	case oneOfIgnoreCase:
+		return fmt.Sprintf("must be one of [%s]", strings.Join(c, ", "))
+	case delimitedOneOfIgnoreCase:
+		return fmt.Sprintf("must be a %q-separated list of [%s]", c.sep, strings.Join(c.values, ", "))
+	case uniqueBy:
+		return "items must be unique by " + strings.Join(c.keys, ", ")
+	case allChecks:
+		return describeChecks(c)
+	case anyChecks:
+		parts := make([]string, len(c))
+		for i, child := range c {
+			parts[i] = describeCheck(child)
+		}
+		return "any of: " + strings.Join(parts, " | ")
+	}
+	return "is validated"
 }
