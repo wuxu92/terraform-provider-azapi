@@ -92,7 +92,7 @@ type providerData struct {
 	DisableDefaultOutput         types.Bool   `tfsdk:"disable_default_output"`
 	AlwaysAcquirePolicyToken     types.Bool   `tfsdk:"always_acquire_policy_token"`
 	PreserveResourceIDCasing     types.Bool   `tfsdk:"preserve_resource_id_casing"`
-	EnableResourcePlugins        types.Bool   `tfsdk:"enable_resource_plugins"`
+	ResourcePlugins              types.Object `tfsdk:"resource_plugins"`
 	MaximumBusyRetryAttempts     types.Int32  `tfsdk:"maximum_busy_retry_attempts"`
 }
 
@@ -347,10 +347,7 @@ func (p Provider) Schema(ctx context.Context, request provider.SchemaRequest, re
 				Optional:    true,
 				Description: "Preserve the existing casing of the resource ID in state. The default is false. When set to true, if the resource ID the provider would write back to state differs from the value already in state only by casing, the existing casing is kept. This is useful when consumers of the resource ID (or the `azapi_resource` identity) require a specific casing that the Azure API may not preserve. This only affects the `id` (and `resource_id`) attributes; other properties are unaffected. This can also be sourced from the `ARM_PRESERVE_RESOURCE_ID_CASING` Environment Variable.",
 			},
-			"enable_resource_plugins": schema.BoolAttribute{
-				Optional:            true,
-				MarkdownDescription: "Enable resource plugins for `azapi_resource`. The default is `false`. When set to `true`, `azapi_resource` applies curated rules for the resource types the provider has plugins for: plan-time validation of `body`, plan-time checks for changes the API rejects, and request adjustments the API requires. This can also be sourced from the `ARM_ENABLE_RESOURCE_PLUGINS` Environment Variable. See [Feature: Resource Plugins](guides/feature_resource_plugins.html) to learn more.",
-			},
+			"resource_plugins": resourcePluginsSchema(),
 			"maximum_busy_retry_attempts": schema.Int32Attribute{
 				Optional:            true,
 				MarkdownDescription: "DEPRECATED - The maximum number of retries to attempt if the Azure API returns an HTTP 408, 429, 500, 502, 503, or 504 response. The default is `32767`, this allows the provider to rely on the resource timeout values rather than a maximum retry count. The resource-specific retry configuration may additionally be used to retry on other errors and conditions. This property will be removed in a future version.",
@@ -628,12 +625,9 @@ func (p Provider) Configure(ctx context.Context, request provider.ConfigureReque
 		}
 	}
 
-	if model.EnableResourcePlugins.IsNull() {
-		if v := os.Getenv("ARM_ENABLE_RESOURCE_PLUGINS"); v != "" {
-			model.EnableResourcePlugins = types.BoolValue(v == "true")
-		} else {
-			model.EnableResourcePlugins = types.BoolValue(false)
-		}
+	resourcePlugins, diags := expandResourcePlugins(ctx, model.ResourcePlugins)
+	if response.Diagnostics.Append(diags...); response.Diagnostics.HasError() {
+		return
 	}
 
 	var cloudConfig cloud.Configuration
@@ -739,7 +733,7 @@ func (p Provider) Configure(ctx context.Context, request provider.ConfigureReque
 			IgnoreNoOpChanges:        model.IgnoreNoOpChanges.ValueBool(),
 			DisableDefaultOutput:     model.DisableDefaultOutput.ValueBool(),
 			PreserveResourceIDCasing: model.PreserveResourceIDCasing.ValueBool(),
-			EnableResourcePlugins:    model.EnableResourcePlugins.ValueBool(),
+			ResourcePlugins:          resourcePlugins,
 		},
 		SkipProviderRegistration:    model.SkipProviderRegistration.ValueBool(),
 		DisableCorrelationRequestID: model.DisableCorrelationRequestID.ValueBool(),

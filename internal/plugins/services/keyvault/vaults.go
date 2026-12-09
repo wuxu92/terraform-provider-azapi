@@ -4,13 +4,17 @@ import (
 	"github.com/Azure/terraform-provider-azapi/internal/plugins"
 )
 
+// accessPoliciesIssue asks the API definition to mark accessPolicies required.
+const accessPoliciesIssue = "https://github.com/Azure/azure-rest-api-specs/issues/19022"
+
 // Vaults returns the plugin for Microsoft.KeyVault/vaults. The API errors its
-// rules predict were confirmed live.
+// rules predict were confirmed live with API version 2025-05-01.
 func Vaults() plugins.Plugin {
 	return plugins.Plugin{
-		Type:     "Microsoft.KeyVault/vaults",
-		Versions: plugins.From("2019-09-01"),
-		Enforce:  true,
+		Type:            "Microsoft.KeyVault/vaults",
+		Versions:        plugins.From("2019-09-01"),
+		Enforce:         true,
+		VerifiedThrough: "2025-05-01",
 		Rules: plugins.Rules{
 			Validate: map[string][]plugins.Check{
 				"name": {
@@ -42,16 +46,26 @@ func Vaults() plugins.Plugin {
 					Severity: plugins.Warning,
 				},
 			},
-			// RemotePaths also catches a retention set outside this configuration.
 			Transitions: map[string][]plugins.Transition{
 				"properties.softDeleteRetentionInDays": plugins.Immutable(
 					"cannot change from {from} to {to}: the retention period is fixed once set; create a new vault to use a different period"),
 			},
-			RemotePaths: []string{"properties.softDeleteRetentionInDays"},
-			// The API requires accessPolicies, even with RBAC authorization.
-			PutDefaults: []plugins.PutDefault{{Path: "properties.accessPolicies", Value: []any{}}},
-			// A PUT with createMode "recover" on an existing vault changes nothing.
-			CreateOnly: []string{"properties.createMode"},
+			RequiredOnCreate: []plugins.RequiredValue{{
+				Path:     "properties.accessPolicies",
+				Value:    []any{},
+				Evidence: "seen live: the API rejects a vault without accessPolicies, even with RBAC authorization",
+				Upstream: accessPoliciesIssue,
+			}},
+			PreserveChildren: []plugins.RequestRule{{
+				Path:     "properties.accessPolicies",
+				Evidence: "seen live: the API rejects an update without accessPolicies; resending the list Azure has keeps the policies",
+				Upstream: accessPoliciesIssue,
+			}},
+			OmitOnUpdate: []plugins.RequestRule{{
+				Path: "properties.createMode",
+				Evidence: "seen live with API version 2025-05-01: a PUT with createMode \"recover\" on an existing vault succeeds " +
+					"but applies nothing; access policies, other properties and tags keep their values",
+			}},
 			Equivalent: map[string]plugins.Equivalence{
 				"properties.sku.name":                                  plugins.IgnoreCase,
 				"properties.networkAcls.defaultAction":                 plugins.IgnoreCase,

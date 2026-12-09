@@ -166,6 +166,9 @@ output "quarantine_policy" {
 
 	~> If the planned value is different from the state value, Terraform will destroy and recreate the resource unless either the planned or state value is null.
 - `replace_triggers_refs` (List of String) A list of paths in the current Terraform configuration. When the values at these paths change, the resource will be replaced.
+- `resource_plugin` (String) How the provider's resource plugin for the resource type applies to this resource, when the provider enables resource plugins. Possible values are `inherit`, `off` and `full`. The default is `inherit`: the plugin reports plan-time diagnostics only. `off` runs no rule. `full` also lets the plugin plan replacements, adjust the request and suppress drift, for the effects the provider's `resource_plugins.allowed_effects` allows for the type. Changing this argument does not send a request to Azure. See [Feature: Resource Plugins](../guides/feature_resource_plugins.html) to learn more.
+
+	-> Value must be one of: ["inherit" "off" "full"].
 - `response_export_values` (Dynamic) The attribute can accept either a list or a map.
 
 	- **List**: A list of paths that need to be exported from the response body. Setting it to `["*"]` will export the full response body. Here's an example. If it sets to `["properties.loginServer", "properties.policies.quarantinePolicy.status"]`, it will set the following HCL object to the computed property output.

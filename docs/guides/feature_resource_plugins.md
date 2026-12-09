@@ -8,14 +8,18 @@ description: |-
 
 Resource plugins attach curated knowledge about specific Azure resource types to `azapi_resource`. With plugins enabled, `azapi_resource` keeps its schema and its `body` attribute unchanged, and additionally:
 
-- validates `name` and `body` values the embedded API definitions do not constrain, such as name formats, number ranges, UUIDs, resource IDs, and enum values: most Azure enums accept values added later, so the definitions accept any string for them; a plugin limits such a property to the values its API version defines, ignoring case,
+- validates `name` and `body` values the embedded API definitions do not constrain, such as name formats, number ranges, UUIDs and resource IDs,
+- warns about enum values the API version does not define: most Azure enums accept values added later, so such a value is a warning, never an error,
 - rejects at plan time changes and property combinations the API refuses, and resource types `azapi_resource` cannot manage,
-- plans replacement when the API cannot change a value in place,
 - warns about settings that have no effect, retired values and changes Azure does not apply,
+
+and, only for resources that opt in and resource types the provider configuration allows:
+
+- plans replacement when the API cannot change a value in place,
 - adjusts the request body where the API requires it,
 - ignores differences in how Azure writes a value back, such as letter case or an IP address returned as a `/32` block, so they don't show up as changes.
 
-Rules are keyed by resource type and API version range, so they apply to every API version you choose within that range.
+Rules are keyed by resource type and API version range. Every rule has an ID, which every finding names.
 
 ## Enable resource plugins
 
@@ -23,17 +27,85 @@ Resource plugins are off by default. Enable them in the provider block, or set t
 
 ```hcl
 provider "azapi" {
-  enable_resource_plugins = true
+  resource_plugins = {
+    enabled = true
+  }
 }
 ```
 
-Setting `schema_validation_enabled = false` on a resource also turns off its plugin validation: the rules listed under Validation below. Plan-time checks, replacement, request adjustments and drift rules still apply. Terraform checks the embedded schema before it configures the provider, so a configuration with schema errors reports those first, and plugin findings appear once they are fixed. `terraform validate` never runs plugins.
+This turns on plan-time diagnostics only. A plugin can change what Terraform does to a resource in three ways, called effects:
 
-Plugin findings are reported as errors when a plugin is enforced for the resource type. An advisory plugin reports the same findings as warnings. Some findings are warnings in either mode. Replacement is planned in both modes when a plugin finds a change the API cannot apply in place: `terraform plan` shows the resource as replaced, and `terraform apply` deletes it and creates it again. Because `body` is a single attribute, Terraform shows `body` as the attribute that forces replacement; the provider adds a warning naming the property that caused it. To keep a resource from being deleted, set `lifecycle { prevent_destroy = true }`.
+| Effect | What the plugin does |
+|---|---|
+| `replace` | Plans replacing the resource when a change cannot be applied in place. `terraform apply` deletes the resource and creates it again. |
+| `request` | Changes the request sent to Azure, for example resending child resources the configuration omits, or sending `null` to clear a removed property. |
+| `drift` | Treats a value Azure writes differently, e.g. in another letter case, as the configured value. |
 
-Plan-time checks and replacement decisions also see values from the last read of the resource for the properties a plugin needs, such as a Key Vault retention period set outside Terraform. So adding a property to the configuration with the value the resource already has, or the value Azure uses when it is omitted, does not plan a replacement. With `terraform plan -refresh=false`, those values can be stale. A value that differs from the current one only in letter case, or that is equivalent to it as described under Drift, does not count as a change.
+An effect applies to a resource only when all of these hold:
+
+1. The provider allows the effect for the resource type in `resource_plugins.allowed_effects`.
+2. The resource sets `resource_plugin = "full"`.
+3. The plugin is enforced and verified with the resource's API version (see below).
+
+```hcl
+provider "azapi" {
+  resource_plugins = {
+    enabled = true
+    allowed_effects = {
+      "Microsoft.KeyVault/vaults" = ["request", "drift"]
+    }
+  }
+}
+
+resource "azapi_resource" "vault" {
+  type            = "Microsoft.KeyVault/vaults@2025-05-01"
+  resource_plugin = "full"
+  # ...
+}
+```
+
+| `resource_plugin` | Diagnostics | `replace`, `request`, `drift` |
+|---|---|---|
+| `inherit` (default) | yes | no |
+| `full` | yes | the effects the provider allows for the type, when the plugin is verified with the API version |
+| `off` | no | no |
+
+When a resource sets `full` but an effect does not apply, the plan shows a warning on `resource_plugin` that lists the rules that do not run and why. Changing `resource_plugin` alone never sends a request to Azure or replaces the resource: the setting applies from the next change of `body` or `type`. A module can expose `resource_plugin` as a variable that defaults to `inherit`, so the root module decides both the types and the resources that get effects.
+
+To turn off single rules, list their IDs per resource type in `resource_plugins.disabled_rules`:
+
+```hcl
+provider "azapi" {
+  resource_plugins = {
+    enabled = true
+    disabled_rules = {
+      "Microsoft.Storage/storageAccounts" = ["validate:properties.networkAcls.ipRules[].value"]
+    }
+  }
+}
+```
+
+The provider rejects a type or rule ID that no plugin has.
+
+### Enforced and advisory plugins
+
+A plugin is enforced when its rules were confirmed against the live API, up to the API version listed for it below. For those API versions, its errors fail the plan, and its effects can apply. For later API versions, and for every API version of an advisory plugin, errors are reported as warnings and effects never apply, because the behavior they rely on is not confirmed for those versions. Some findings are warnings in either case. Preview API versions are covered only where the reference below says so.
+
+A replacement is reported as a warning naming the property that caused it, because Terraform shows `body`, a single attribute, as the attribute that forces replacement. To keep a resource from being deleted, set `lifecycle { prevent_destroy = true }`. Request changes are reported as a warning in the plan, listing the properties the request will send beyond `body`.
+
+### Values Azure has
+
+Plan-time checks and replacement decisions also see values from the last read of the resource for the properties a plugin needs, such as a Key Vault retention period set outside Terraform. So adding a property to the configuration with the value the resource already has, or the value Azure uses when it is omitted, does not plan a replacement. When those values are not available, for example after a provider upgrade changed the rules, a check that needs them is skipped until the next refresh: missing data never plans a replacement. With `terraform plan -refresh=false`, the values can be stale. A value that differs from the current one only in letter case, or that is equivalent to it as described under Drift, does not count as a change. A property removed from the configuration, or set to `null`, leaves the value Azure has alone and plans no replacement.
+
+Properties listed in `ignore_body_changes` never decide a plan-time outcome. Properties set in `sensitive_body` count as set, but their values are not checked.
+
+### Other settings
+
+Setting `schema_validation_enabled = false` on a resource also turns off its plugin validation: the rules listed under Validation below. Other rules still apply. Terraform checks the embedded schema before it configures the provider, so a configuration with schema errors reports those first, and plugin findings appear once they are fixed. `terraform validate` never runs plugins.
 
 ## Covered resource types
+
+Replacement, request adjustments and drift below apply only to resources that get those effects, as described under [Enable resource plugins](#enable-resource-plugins). The [rule reference](#rule-reference) lists the ID and effect of every rule.
 
 ### Microsoft.Authorization/roleAssignments (API versions 2020-04-01-preview and later, advisory)
 
@@ -42,7 +114,7 @@ Validation:
 - `name`: a UUID.
 - `properties.principalId`: a UUID.
 - `properties.roleDefinitionId`: the resource ID of a role definition.
-- `properties.principalType`: a value the API version defines (`User`, `Group`, `ServicePrincipal`, `ForeignGroup`; `Device` from 2020-10-01-preview; `AgentUser` and `AgentServicePrincipal` from 2022-04-01).
+- `properties.principalType`: warns on a value the API version does not define (`User`, `Group`, `ServicePrincipal`, `ForeignGroup`; `Device` from 2020-10-01-preview; `AgentUser` and `AgentServicePrincipal` from 2022-04-01).
 - `properties.description` and `properties.condition`: not empty.
 - `properties.conditionVersion`: `2.0`.
 
@@ -57,24 +129,24 @@ Replacement:
 
 Request adjustments:
 
-- An update sends `null` for `properties.description`, `properties.condition` and `properties.conditionVersion` when the configuration omits them and the role assignment has them, so removing them from the configuration clears them in Azure.
+- An update sends `null` for `properties.description`, `properties.condition` and `properties.conditionVersion` when the configuration set them in an earlier apply, no longer sets them, and the role assignment still has them, so removing them from the configuration clears them in Azure. A value set outside Terraform, or brought into state by import, is kept.
 
 Drift:
 
 - `properties.principalId` is compared case-insensitively.
 
-### Microsoft.KeyVault/vaults (API versions 2019-09-01 and later, enforced)
+### Microsoft.KeyVault/vaults (API versions 2019-09-01 and later, enforced through 2025-05-01)
 
 Validation:
 
 - `name`: 3-24 characters; starts with a letter, ends with a letter or digit, and contains only letters, digits and non-consecutive hyphens.
 - `properties.softDeleteRetentionInDays`: a whole number from 7 to 90.
 - `properties.enablePurgeProtection`: only `true` is accepted. Omit the property to leave purge protection disabled.
-- `properties.sku.family`, `properties.networkAcls.defaultAction` and `properties.networkAcls.bypass`: a value the API version defines.
+- `properties.sku.family`, `properties.networkAcls.defaultAction` and `properties.networkAcls.bypass`: warns on a value the API version does not define.
 - `properties.networkAcls.ipRules[*].value`: a public IPv4 address or public IPv4 CIDR block. Private ranges (10.x, 172.16-31.x, 192.168.x) are rejected, as Azure does.
 - `properties.networkAcls.virtualNetworkRules[*].id`: a subnet resource ID.
 - `properties.accessPolicies`: at most 1024 entries. `properties.accessPolicies[*].objectId`: a UUID.
-- `properties.accessPolicies[*].permissions.keys`, `.secrets`, `.certificates` and `.storage`: Key Vault permissions the API version defines, compared case-insensitively. `all` and the key permissions `release`, `rotate`, `getrotationpolicy` and `setrotationpolicy` are accepted in every version, although some versions do not define them.
+- `properties.accessPolicies[*].permissions.keys`, `.secrets`, `.certificates` and `.storage`: warns on a Key Vault permission the API version does not define, compared case-insensitively. `all` and the key permissions `release`, `rotate`, `getrotationpolicy` and `setrotationpolicy` are accepted in every version, although some versions do not define them.
 
 Plan-time checks:
 
@@ -119,7 +191,7 @@ resource "azapi_resource" "vault" {
 
 Build `resource_id` from the same values the vault uses, not from `azapi_resource.vault` attributes, which would create a dependency cycle. The purge runs only when the action resource is destroyed, not when the vault alone is replaced. Azure rejects the purge of a vault with purge protection enabled, so don't use this for those vaults.
 
-### Microsoft.KeyVault/vaults/accessPolicies (API versions 2016-10-01 and later, enforced)
+### Microsoft.KeyVault/vaults/accessPolicies (API versions 2016-10-01 and later, enforced through 2026-05-15)
 
 Plan-time checks:
 
@@ -149,14 +221,14 @@ resource "azapi_resource" "vault" {
 
 Validation:
 
-- `sku.tier` and `sku.family`: a value the API version defines.
+- `sku.tier` and `sku.family`: warns on a value the API version does not define.
 - `properties.expressRoutePort.id`: an ExpressRoute port resource ID.
 
 Plan-time checks:
 
 - `properties.serviceProviderProperties` cannot be set together with `properties.expressRoutePort` or `properties.bandwidthInGbps`.
 - `properties.serviceProviderProperties` requires `serviceProviderName`, `peeringLocation` and `bandwidthInMbps`; `properties.expressRoutePort` requires `properties.bandwidthInGbps`.
-- `sku.family` cannot be `MeteredData` when `sku.tier` is `Basic` or `Local`, on create. When the configuration omits them, `sku.tier` is taken to be `Standard` and `sku.family` `UnlimitedData`, as Azure assumes.
+- `sku.family` cannot be `MeteredData` when `sku.tier` is `Basic` or `Local`, on create. When the configuration omits them, `sku.tier` is taken to be `Standard` and `sku.family` `UnlimitedData`, as Azure assumes; these defaults also apply to the `sku.family` replacement below when the circuit's values are not known.
 - From API version 2025-09-01: a `MultiCloud` circuit requires `properties.partnerAccountId` or `properties.activationKey`, on create.
 - Changing `serviceProviderName`, `peeringLocation` or `properties.expressRoutePort.id`, decreasing `bandwidthInMbps`, or changing `sku.family` from `UnlimitedData` to `MeteredData`, plans a replacement.
 - Warning, from API version 2021-08-01: `properties.authorizationKey` is not applied when the circuit is created. Apply again after creation to set it.
@@ -169,7 +241,7 @@ Drift:
 
 - `serviceProviderName` and `peeringLocation` are compared case-insensitively.
 
-### Microsoft.Storage/storageAccounts (API versions 2023-05-01 and later, advisory)
+### Microsoft.Storage/storageAccounts (API versions 2023-05-01 and later, enforced through 2025-06-01)
 
 Validation:
 
@@ -177,7 +249,7 @@ Validation:
 - `properties.networkAcls.virtualNetworkRules[*].id`: a subnet resource ID. `properties.networkAcls.resourceAccessRules[*].resourceId`: a resource ID; `.tenantId`: a UUID.
 - `properties.encryption.identity.userAssignedIdentity`: a user-assigned identity resource ID. `properties.encryption.keyvaultproperties.keyvaulturi`: an `https` URL.
 - `properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainGuid`: a UUID.
-- `kind`, `sku.name`, `properties.allowedCopyScope`, `properties.dnsEndpointType`, `properties.minimumTlsVersion`, `properties.publicNetworkAccess`, `properties.routingPreference.routingChoice`, `properties.sasPolicy.expirationAction`, the queue and table `keyType`, `properties.immutableStorageWithVersioning.immutabilityPolicy.state`, and `properties.azureFilesIdentityBasedAuthentication.defaultSharePermission` and `.directoryServiceOptions`: a value the API version defines, so `StandardV2_LRS` is a valid `sku.name` only in the API versions that define it. `properties.networkAcls.bypass`: a comma-separated list of the values the API version defines.
+- `kind`, `sku.name`, `properties.allowedCopyScope`, `properties.dnsEndpointType`, `properties.minimumTlsVersion`, `properties.publicNetworkAccess`, `properties.routingPreference.routingChoice`, `properties.sasPolicy.expirationAction`, the queue and table `keyType`, `properties.immutableStorageWithVersioning.immutabilityPolicy.state`, and `properties.azureFilesIdentityBasedAuthentication.defaultSharePermission` and `.directoryServiceOptions`: warns on a value the API version does not define, for example `StandardV2_LRS` as `sku.name` with an API version that predates it. `properties.networkAcls.bypass`: warns on items of the comma-separated list the API version does not define.
 
 Plan-time checks:
 
@@ -205,7 +277,6 @@ Replacement:
 
 Request adjustments:
 
-- The API rejects a request without `properties.accessTier` when `kind` is `BlobStorage`, `FileStorage` or `StorageV2`. When `body` omits it, the provider sends `Hot` on create and the account's current tier on update, so a tier changed outside the resource is kept.
 - An update that sends `properties.encryption` without `requireInfrastructureEncryption` resends the account's current value, which the API requires.
 
 Drift:
@@ -213,11 +284,175 @@ Drift:
 - `properties.networkAcls.bypass` is compared as a comma-separated set, ignoring order and case.
 - `extendedLocation.name` is compared as a location name, ignoring case and spaces.
 
+## Rule reference
+
+Generated from the plugins built into the provider. Use a rule ID in `resource_plugins.disabled_rules` to turn the rule off.
+
+<!-- BEGIN GENERATED RULE REFERENCE: go generate -->
+
+### Microsoft.Authorization/roleAssignments
+
+API versions 2020-04-01-preview and later, previews included. Advisory: errors are reported as warnings, and replacement, request and drift rules do not run.
+
+| Rule ID | Effect | Path | Rule |
+|---|---|---|---|
+| `validate:name` | diagnostics | `name` | is validated |
+| `validate:properties.condition` | diagnostics | `properties.condition` | is validated |
+| `validate:properties.conditionVersion` | diagnostics | `properties.conditionVersion` | must be one of [2.0] |
+| `validate:properties.description` | diagnostics | `properties.description` | is validated |
+| `validate:properties.principalId` | diagnostics | `properties.principalId` | is validated |
+| `validate:properties.principalType` | diagnostics | `properties.principalType` | warns on values the API definition does not list |
+| `validate:properties.roleDefinitionId` | diagnostics | `properties.roleDefinitionId` | is validated |
+| `force_new:properties.principalId` | replace | `properties.principalId` | cannot be changed in place, so a change replaces the resource |
+| `requirement:properties.conditionVersion` | diagnostics | `properties.conditionVersion` | error: requires `properties.condition` |
+| `requirement:properties.delegatedManagedIdentityResourceId` | diagnostics | `properties.delegatedManagedIdentityResourceId` | warning: needs read_query_parameters = { tenantId = ["<identity tenant ID>"] } when the identity is in another tenant; without it, Azure returns 404 when reading the role assignment and Terraform drops it from state |
+| `clear_on_remove:properties.description` | request | `properties.description` | removing it from the configuration sends null to clear it |
+| `clear_on_remove:properties.condition` | request | `properties.condition` | removing it from the configuration sends null to clear it |
+| `clear_on_remove:properties.conditionVersion` | request | `properties.conditionVersion` | removing it from the configuration sends null to clear it |
+| `equivalent:properties.principalId` | drift | `properties.principalId` | a remote value written differently counts as the configured value |
+
+### Microsoft.KeyVault/vaults
+
+API versions 2019-09-01 and later, stable only. Enforced through API version 2025-05-01: errors fail the plan, and replacement, request and drift rules can run with `resource_plugin = "full"`. Advisory for later API versions.
+
+| Rule ID | Effect | Path | Rule |
+|---|---|---|---|
+| `validate:name` | diagnostics | `name` | is validated |
+| `validate:properties.accessPolicies` | diagnostics | `properties.accessPolicies` | is validated |
+| `validate:properties.accessPolicies[].objectId` | diagnostics | `properties.accessPolicies[].objectId` | is validated |
+| `validate:properties.accessPolicies[].permissions.certificates[]` | diagnostics | `properties.accessPolicies[].permissions.certificates[]` | warns on values the API definition does not list |
+| `validate:properties.accessPolicies[].permissions.keys[]` | diagnostics | `properties.accessPolicies[].permissions.keys[]` | warns on values the API definition does not list |
+| `validate:properties.accessPolicies[].permissions.secrets[]` | diagnostics | `properties.accessPolicies[].permissions.secrets[]` | warns on values the API definition does not list |
+| `validate:properties.accessPolicies[].permissions.storage[]` | diagnostics | `properties.accessPolicies[].permissions.storage[]` | warns on values the API definition does not list |
+| `validate:properties.enablePurgeProtection` | diagnostics | `properties.enablePurgeProtection` | is validated |
+| `validate:properties.networkAcls.bypass` | diagnostics | `properties.networkAcls.bypass` | warns on values the API definition does not list |
+| `validate:properties.networkAcls.defaultAction` | diagnostics | `properties.networkAcls.defaultAction` | warns on values the API definition does not list |
+| `validate:properties.networkAcls.ipRules[].value` | diagnostics | `properties.networkAcls.ipRules[].value` | is validated |
+| `validate:properties.networkAcls.virtualNetworkRules[].id` | diagnostics | `properties.networkAcls.virtualNetworkRules[].id` | is validated |
+| `validate:properties.sku.family` | diagnostics | `properties.sku.family` | warns on values the API definition does not list |
+| `validate:properties.softDeleteRetentionInDays` | diagnostics | `properties.softDeleteRetentionInDays` | is validated |
+| `requirement:properties.accessPolicies` | diagnostics | `properties.accessPolicies` | warning: is ignored by Azure when `properties.enableRbacAuthorization` is true |
+| `transition:properties.softDeleteRetentionInDays` | diagnostics | `properties.softDeleteRetentionInDays` | cannot change from {from} to {to}: the retention period is fixed once set; create a new vault to use a different period |
+| `preserve_children:properties.accessPolicies` | request | `properties.accessPolicies` | an update that omits it resends the value Azure has |
+| `omit_on_update:properties.createMode` | request | `properties.createMode` | is sent only on create |
+| `required_on_create:properties.accessPolicies` | request | `properties.accessPolicies` | a create request that omits it sends a list |
+| `equivalent:properties.accessPolicies[].permissions.certificates` | drift | `properties.accessPolicies[].permissions.certificates` | a remote value written differently counts as the configured value |
+| `equivalent:properties.accessPolicies[].permissions.keys` | drift | `properties.accessPolicies[].permissions.keys` | a remote value written differently counts as the configured value |
+| `equivalent:properties.accessPolicies[].permissions.secrets` | drift | `properties.accessPolicies[].permissions.secrets` | a remote value written differently counts as the configured value |
+| `equivalent:properties.accessPolicies[].permissions.storage` | drift | `properties.accessPolicies[].permissions.storage` | a remote value written differently counts as the configured value |
+| `equivalent:properties.networkAcls.bypass` | drift | `properties.networkAcls.bypass` | a remote value written differently counts as the configured value |
+| `equivalent:properties.networkAcls.defaultAction` | drift | `properties.networkAcls.defaultAction` | a remote value written differently counts as the configured value |
+| `equivalent:properties.networkAcls.ipRules[].value` | drift | `properties.networkAcls.ipRules[].value` | a remote value written differently counts as the configured value |
+| `equivalent:properties.networkAcls.virtualNetworkRules[].id` | drift | `properties.networkAcls.virtualNetworkRules[].id` | a remote value written differently counts as the configured value |
+| `equivalent:properties.sku.name` | drift | `properties.sku.name` | a remote value written differently counts as the configured value |
+| `list_keys:properties.networkAcls.ipRules` | drift | `properties.networkAcls.ipRules` | items match by value |
+| `list_keys:properties.networkAcls.virtualNetworkRules` | drift | `properties.networkAcls.virtualNetworkRules` | items match by id |
+
+### Microsoft.KeyVault/vaults/accessPolicies
+
+API versions 2016-10-01 and later, previews included. Enforced through API version 2026-05-15: errors fail the plan, and replacement, request and drift rules can run with `resource_plugin = "full"`. Advisory for later API versions.
+
+| Rule ID | Effect | Path | Rule |
+|---|---|---|---|
+| `unsupported` | diagnostics | `type` | is not supported by azapi_resource: the API has no GET or DELETE for access policies, so azapi_resource would retry reading them after the PUT until the create timeout. Set the access policies in `properties.accessPolicies` of the Microsoft.KeyVault/vaults resource instead |
+
+### Microsoft.Network/expressRouteCircuits
+
+API versions 2018-08-01 and later, stable only. Advisory: errors are reported as warnings, and replacement, request and drift rules do not run.
+
+| Rule ID | Effect | Path | API versions | Rule |
+|---|---|---|---|---|
+| `validate:properties.expressRoutePort.id` | diagnostics | `properties.expressRoutePort.id` | all | is validated |
+| `validate:sku.family` | diagnostics | `sku.family` | all | warns on values the API definition does not list |
+| `validate:sku.tier` | diagnostics | `sku.tier` | all | warns on values the API definition does not list |
+| `force_new:properties.serviceProviderProperties.serviceProviderName` | replace | `properties.serviceProviderProperties.serviceProviderName` | all | cannot be changed in place, so a change replaces the resource |
+| `force_new:properties.serviceProviderProperties.peeringLocation` | replace | `properties.serviceProviderProperties.peeringLocation` | all | cannot be changed in place, so a change replaces the resource |
+| `force_new:properties.expressRoutePort.id` | replace | `properties.expressRoutePort.id` | all | cannot be changed in place, so a change replaces the resource |
+| `requirement:properties.serviceProviderProperties` | diagnostics | `properties.serviceProviderProperties` | all | error: cannot be set together with `properties.expressRoutePort`, `properties.bandwidthInGbps` |
+| `requirement:properties.serviceProviderProperties.serviceProviderName` | diagnostics | `properties.serviceProviderProperties.serviceProviderName` | all | error: must be set when `properties.serviceProviderProperties` is set |
+| `requirement:properties.serviceProviderProperties.peeringLocation` | diagnostics | `properties.serviceProviderProperties.peeringLocation` | all | error: must be set when `properties.serviceProviderProperties` is set |
+| `requirement:properties.serviceProviderProperties.bandwidthInMbps` | diagnostics | `properties.serviceProviderProperties.bandwidthInMbps` | all | error: must be set when `properties.serviceProviderProperties` is set |
+| `requirement:properties.bandwidthInGbps` | diagnostics | `properties.bandwidthInGbps` | all | error: must be set when `properties.expressRoutePort` is set |
+| `requirement:sku.family` | diagnostics | `sku.family` | all | error: cannot be `MeteredData` when `sku.tier` is `{sku.tier}` |
+| `transition:properties.serviceProviderProperties.bandwidthInMbps` | replace | `properties.serviceProviderProperties.bandwidthInMbps` | all | cannot decrease from {from} to {to} in place, so the resource must be replaced |
+| `transition:sku.family` | replace | `sku.family` | all | cannot change from {from} to {to} in place, so the resource must be replaced |
+| `preserve_children:properties.peerings` | request | `properties.peerings` | all | an update that omits it resends the value Azure has |
+| `preserve_children:properties.authorizations` | request | `properties.authorizations` | all | an update that omits it resends the value Azure has |
+| `equivalent:properties.serviceProviderProperties.peeringLocation` | drift | `properties.serviceProviderProperties.peeringLocation` | all | a remote value written differently counts as the configured value |
+| `equivalent:properties.serviceProviderProperties.serviceProviderName` | drift | `properties.serviceProviderProperties.serviceProviderName` | all | a remote value written differently counts as the configured value |
+| `transition:properties.authorizationKey` | diagnostics | `properties.authorizationKey` | from 2021-08-01 | is not applied when the circuit is created; apply again after creation to set it |
+| `requirement:properties.partnerAccountId` | diagnostics | `properties.partnerAccountId` | from 2025-09-01 | error: or `properties.activationKey` must be set when `sku.tier` is `MultiCloud` |
+
+### Microsoft.Storage/storageAccounts
+
+API versions 2023-05-01 and later, stable only. Enforced through API version 2025-06-01: errors fail the plan, and replacement, request and drift rules can run with `resource_plugin = "full"`. Advisory for later API versions.
+
+| Rule ID | Effect | Path | Rule |
+|---|---|---|---|
+| `validate:kind` | diagnostics | `kind` | warns on values the API definition does not list |
+| `validate:properties.allowedCopyScope` | diagnostics | `properties.allowedCopyScope` | warns on values the API definition does not list |
+| `validate:properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainGuid` | diagnostics | `properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainGuid` | is validated |
+| `validate:properties.azureFilesIdentityBasedAuthentication.defaultSharePermission` | diagnostics | `properties.azureFilesIdentityBasedAuthentication.defaultSharePermission` | warns on values the API definition does not list |
+| `validate:properties.azureFilesIdentityBasedAuthentication.directoryServiceOptions` | diagnostics | `properties.azureFilesIdentityBasedAuthentication.directoryServiceOptions` | warns on values the API definition does not list |
+| `validate:properties.dnsEndpointType` | diagnostics | `properties.dnsEndpointType` | warns on values the API definition does not list |
+| `validate:properties.encryption.identity.userAssignedIdentity` | diagnostics | `properties.encryption.identity.userAssignedIdentity` | is validated |
+| `validate:properties.encryption.keyvaultproperties.keyvaulturi` | diagnostics | `properties.encryption.keyvaultproperties.keyvaulturi` | is validated |
+| `validate:properties.encryption.services.queue.keyType` | diagnostics | `properties.encryption.services.queue.keyType` | warns on values the API definition does not list |
+| `validate:properties.encryption.services.table.keyType` | diagnostics | `properties.encryption.services.table.keyType` | warns on values the API definition does not list |
+| `validate:properties.immutableStorageWithVersioning.immutabilityPolicy.state` | diagnostics | `properties.immutableStorageWithVersioning.immutabilityPolicy.state` | warns on values the API definition does not list |
+| `validate:properties.minimumTlsVersion` | diagnostics | `properties.minimumTlsVersion` | warns on values the API definition does not list |
+| `validate:properties.networkAcls.bypass` | diagnostics | `properties.networkAcls.bypass` | warns on ","-separated values the API definition does not list |
+| `validate:properties.networkAcls.ipRules[].value` | diagnostics | `properties.networkAcls.ipRules[].value` | is validated |
+| `validate:properties.networkAcls.resourceAccessRules[].resourceId` | diagnostics | `properties.networkAcls.resourceAccessRules[].resourceId` | is validated |
+| `validate:properties.networkAcls.resourceAccessRules[].tenantId` | diagnostics | `properties.networkAcls.resourceAccessRules[].tenantId` | is validated |
+| `validate:properties.networkAcls.virtualNetworkRules[].id` | diagnostics | `properties.networkAcls.virtualNetworkRules[].id` | is validated |
+| `validate:properties.publicNetworkAccess` | diagnostics | `properties.publicNetworkAccess` | warns on values the API definition does not list |
+| `validate:properties.routingPreference.routingChoice` | diagnostics | `properties.routingPreference.routingChoice` | warns on values the API definition does not list |
+| `validate:properties.sasPolicy.expirationAction` | diagnostics | `properties.sasPolicy.expirationAction` | warns on values the API definition does not list |
+| `validate:sku.name` | diagnostics | `sku.name` | warns on values the API definition does not list |
+| `force_new:extendedLocation.name` | replace | `extendedLocation.name` | cannot be changed in place, so a change replaces the resource |
+| `force_new:properties.isHnsEnabled` | replace | `properties.isHnsEnabled` | cannot be changed in place, so a change replaces the resource |
+| `force_new:properties.isNfsV3Enabled` | replace | `properties.isNfsV3Enabled` | cannot be changed in place, so a change replaces the resource |
+| `force_new:properties.dnsEndpointType` | replace | `properties.dnsEndpointType` | cannot be changed in place, so a change replaces the resource |
+| `force_new:properties.encryption.requireInfrastructureEncryption` | replace | `properties.encryption.requireInfrastructureEncryption` | cannot be changed in place, so a change replaces the resource |
+| `force_new:properties.encryption.services.queue.keyType` | replace | `properties.encryption.services.queue.keyType` | cannot be changed in place, so a change replaces the resource |
+| `force_new:properties.encryption.services.table.keyType` | replace | `properties.encryption.services.table.keyType` | cannot be changed in place, so a change replaces the resource |
+| `requirement:properties.accessTier` | diagnostics | `properties.accessTier` | error: cannot be set when `kind` is "{kind}": it is only available for kinds [BlobStorage, FileStorage, StorageV2] |
+| `requirement:properties.isHnsEnabled` | diagnostics | `properties.isHnsEnabled` | error: cannot be true when `kind` is "{kind}": hierarchical namespace is only available for kinds [BlobStorage, BlockBlobStorage, StorageV2] |
+| `requirement:properties.isNfsV3Enabled:hns` | diagnostics | `properties.isNfsV3Enabled` | error: cannot be true unless `properties.isHnsEnabled` is true |
+| `requirement:properties.isNfsV3Enabled:account` | diagnostics | `properties.isNfsV3Enabled` | error: cannot be true for a {sku.name} {kind} account: NFSv3 needs a Standard StorageV2 or a Premium BlockBlobStorage account |
+| `requirement:properties.enableExtendedGroups:nfs` | diagnostics | `properties.enableExtendedGroups` | error: cannot be true unless `properties.isNfsV3Enabled` is true |
+| `requirement:properties.enableExtendedGroups:https` | diagnostics | `properties.enableExtendedGroups` | error: cannot be true unless `properties.supportsHttpsTrafficOnly` is false (it defaults to true) |
+| `requirement:properties.largeFileSharesState` | diagnostics | `properties.largeFileSharesState` | error: cannot be Enabled when `kind` is "{kind}": large file shares are only available for kinds [FileStorage, StorageV2] |
+| `requirement:properties.encryption.requireInfrastructureEncryption` | diagnostics | `properties.encryption.requireInfrastructureEncryption` | error: cannot be true for a {sku.name} {kind} account: infrastructure encryption needs a StorageV2 account, or a Premium BlockBlobStorage or FileStorage account |
+| `requirement:properties.encryption.services.queue.keyType` | diagnostics | `properties.encryption.services.queue.keyType` | error: cannot be Account when `kind` is "Storage" |
+| `requirement:properties.encryption.services.table.keyType` | diagnostics | `properties.encryption.services.table.keyType` | error: cannot be Account when `kind` is "Storage" |
+| `requirement:properties.encryption.keySource` | diagnostics | `properties.encryption.keySource` | error: cannot be Microsoft.Keyvault for a {sku.name} {kind} account: customer-managed keys need a StorageV2 account or a Premium account |
+| `requirement:properties.encryption.identity.userAssignedIdentity` | diagnostics | `properties.encryption.identity.userAssignedIdentity` | error: requires `identity.type` to include UserAssigned, got "{identity.type}" |
+| `requirement:properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainName` | diagnostics | `properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainName` | error: must be set when `properties.azureFilesIdentityBasedAuthentication.directoryServiceOptions` is AD |
+| `requirement:properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainGuid` | diagnostics | `properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainGuid` | error: must be set when `properties.azureFilesIdentityBasedAuthentication.directoryServiceOptions` is AD |
+| `requirement:properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.azureStorageSid` | diagnostics | `properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.azureStorageSid` | error: must be set when `properties.azureFilesIdentityBasedAuthentication.directoryServiceOptions` is AD |
+| `requirement:properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainSid` | diagnostics | `properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainSid` | error: must be set when `properties.azureFilesIdentityBasedAuthentication.directoryServiceOptions` is AD |
+| `requirement:properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.forestName` | diagnostics | `properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.forestName` | error: must be set when `properties.azureFilesIdentityBasedAuthentication.directoryServiceOptions` is AD |
+| `requirement:properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.netBiosDomainName` | diagnostics | `properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.netBiosDomainName` | error: must be set when `properties.azureFilesIdentityBasedAuthentication.directoryServiceOptions` is AD |
+| `transition:kind` | replace | `kind` | may change, which requires replacing the resource unless it is an upgrade from Storage or BlobStorage to StorageV2; cannot change from {from} to {to}: Azure has retired the {to} kind and no longer provisions it; cannot change from {from} to {to} in place, so the resource must be replaced |
+| `transition:properties.immutableStorageWithVersioning.immutabilityPolicy.state` | replace | `properties.immutableStorageWithVersioning.immutabilityPolicy.state` | must be Disabled or Unlocked when the policy is first set, got "{to}"; set Unlocked first, then Locked; cannot change from Locked to {to} in place, so the resource must be replaced; cannot change from {from} to Locked: only an Unlocked policy can be locked |
+| `transition:properties.sasPolicy` | diagnostics | `properties.sasPolicy` | is removed from the configuration, but Azure keeps the existing SAS policy: it cannot be removed once set |
+| `retired:properties.minimumTlsVersion` | diagnostics | `properties.minimumTlsVersion` | TLS1_0, TLS1_1 retired: Azure Storage no longer supports TLS 1.0 and 1.1; use TLS1_2 |
+| `sku_change` | replace | `sku.name` | a tier change, or a replication change across the zonal boundary other than to its migration pair, replaces the account |
+| `resend_immutable:properties.encryption.requireInfrastructureEncryption` | request | `properties.encryption.requireInfrastructureEncryption` | an update that sends its parent object but omits it resends the value Azure has |
+| `equivalent:extendedLocation.name` | drift | `extendedLocation.name` | a remote value written differently counts as the configured value |
+| `equivalent:properties.networkAcls.bypass` | drift | `properties.networkAcls.bypass` | a remote value written differently counts as the configured value |
+
+<!-- END GENERATED RULE REFERENCE -->
+
 ## Example
 
 ```hcl
 provider "azapi" {
-  enable_resource_plugins = true
+  resource_plugins = {
+    enabled = true
+  }
 }
 
 data "azapi_client_config" "current" {}
@@ -254,7 +489,8 @@ Error: Invalid configuration
   16:   name      = "kv--example"
 
 `name` must start with a letter, end with a letter or digit, and contain only
-letters, digits and non-consecutive hyphens, got "kv--example".
+letters, digits and non-consecutive hyphens, got "kv--example". (rule
+`validate:name`)
 
 Reported by the azapi resource plugin for Microsoft.KeyVault/vaults.
 
@@ -271,7 +507,8 @@ Error: Invalid configuration
   24:     }
   25:   }
 
-`properties.softDeleteRetentionInDays` must be between 7 and 90, got 100.
+`properties.softDeleteRetentionInDays` must be between 7 and 90, got 100. (rule
+`validate:properties.softDeleteRetentionInDays`)
 
 Reported by the azapi resource plugin for Microsoft.KeyVault/vaults.
 ```

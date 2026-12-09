@@ -175,7 +175,7 @@ func TestExpressRouteCircuitPreparePut(t *testing.T) {
 			map[string]any{"properties": map[string]any{"peerings": []any{}, "authorizations": authorizations}}},
 	}
 	for _, c := range cases {
-		p.PreparePut(&plugins.Put{Body: c.body, Update: c.remote != nil, Remote: c.remote})
+		p.PreparePut(&plugins.Put{Body: c.body, Update: c.remote != nil, Remote: c.remote}, nil)
 		if !reflect.DeepEqual(c.body, c.want) {
 			t.Errorf("%s: body = %v, want %v", c.name, c.body, c.want)
 		}

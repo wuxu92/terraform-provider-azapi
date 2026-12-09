@@ -18,7 +18,7 @@ func TestRulesResolveInEveryVersion(t *testing.T) {
 	for _, p := range catalog.Registry.Plugins() {
 		covered[p.Type] += 0
 		for _, version := range azure.GetApiVersions(p.Type) {
-			if !p.Versions.Contains(version) {
+			if !p.Covers(version) {
 				continue
 			}
 			def, err := azure.GetResourceDefinition(p.Type, version)

@@ -54,8 +54,11 @@ func ExpressRouteCircuits() plugins.Plugin {
 					"cannot change from {from} to {to} in place, so the resource must be replaced")},
 			},
 			// Peerings and authorizations are child resources, usually managed
-			// separately.
-			KeepRemote: []string{"properties.peerings", "properties.authorizations"},
+			// separately. Advisory: these never run until the plugin is verified.
+			PreserveChildren: []plugins.RequestRule{
+				{Path: "properties.peerings", Evidence: childEvidence},
+				{Path: "properties.authorizations", Evidence: childEvidence},
+			},
 			Equivalent: map[string]plugins.Equivalence{
 				"properties.serviceProviderProperties.serviceProviderName": plugins.IgnoreCase,
 				"properties.serviceProviderProperties.peeringLocation":     plugins.IgnoreCase,
@@ -85,3 +88,7 @@ func ExpressRouteCircuits() plugins.Plugin {
 		}},
 	}
 }
+
+// childEvidence is not live evidence: a PUT that omits a child collection is
+// documented to delete the children.
+const childEvidence = "not confirmed live; ARM deletes child resources a PUT of the parent omits"

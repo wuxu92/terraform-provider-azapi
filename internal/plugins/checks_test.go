@@ -33,7 +33,7 @@ func TestChecks(t *testing.T) {
 		{"max prefix boundary", plugins.IPv4OrCIDR(plugins.MaxPrefix(30)), "203.0.113.0/30", true, ""},
 		{"max prefix exceeded", plugins.IPv4OrCIDR(plugins.MaxPrefix(30)), "203.0.113.0/31", false, "/30 or shorter"},
 		{"max prefix plain address", plugins.IPv4OrCIDR(plugins.MaxPrefix(30)), "203.0.113.1", true, ""},
-		{"public only private", plugins.IPv4OrCIDR(plugins.PublicOnly()), "10.0.0.1", false, "must be a public IP address"},
+		{"public only private", plugins.IPv4OrCIDR(plugins.PublicOnly()), "10.0.0.1", false, "must not be a private (RFC 1918) address"},
 		{"public only private cidr", plugins.IPv4OrCIDR(plugins.PublicOnly()), "192.168.0.0/16", false, ""},
 		{"public only public", plugins.IPv4OrCIDR(plugins.PublicOnly()), "203.0.113.7", true, ""},
 		{"int lower bound", plugins.IntBetween(7, 90), 7.0, true, ""},

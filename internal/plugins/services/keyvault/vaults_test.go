@@ -191,7 +191,7 @@ func TestVaultPreparePut(t *testing.T) {
 			"update of a vault without policies",
 			map[string]any{"properties": map[string]any{}},
 			map[string]any{"properties": map[string]any{}},
-			map[string]any{"properties": map[string]any{"accessPolicies": []any{}}},
+			map[string]any{"properties": map[string]any{}},
 		},
 		{
 			"configured empty list removes policies",
@@ -213,7 +213,7 @@ func TestVaultPreparePut(t *testing.T) {
 		},
 	}
 	for _, c := range cases {
-		p.PreparePut(&plugins.Put{Body: c.body, Update: c.remote != nil, Remote: c.remote})
+		p.PreparePut(&plugins.Put{Body: c.body, Update: c.remote != nil, Remote: c.remote}, nil)
 		if !reflect.DeepEqual(c.body, c.want) {
 			t.Errorf("%s: body = %v, want %v", c.name, c.body, c.want)
 		}

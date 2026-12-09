@@ -202,10 +202,7 @@ func TestStorageAccountReplaceNewlyConfigured(t *testing.T) {
 		{"infrastructure encryption other than read", encryption(false), encryption(true), true},
 	}
 	for _, c := range cases {
-		var remote map[string]any
-		if c.remoteProp != nil {
-			remote = p.RemoteDocument(account("StorageV2", "Standard_LRS", c.remoteProp))
-		}
+		remote := p.RemoteDocument(account("StorageV2", "Standard_LRS", c.remoteProp))
 		got := p.PlanDiff(plugins.Diff{Prior: prior, Planned: account("StorageV2", "Standard_LRS", c.planned), Remote: remote})
 		if (len(got.Replace) != 0) != c.replace {
 			t.Errorf("%s: Replace = %v, want replace=%v", c.name, got.Replace, c.replace)
@@ -234,41 +231,9 @@ func TestStorageAccountPreparePut(t *testing.T) {
 			map[string]any{"properties": map[string]any{"allowBlobPublicAccess": false}}},
 	}
 	for _, c := range cases {
-		p.PreparePut(&plugins.Put{Body: c.body, Update: c.remote != nil, Remote: c.remote})
+		p.PreparePut(&plugins.Put{Body: c.body, Update: c.remote != nil, Remote: c.remote}, nil)
 		if !reflect.DeepEqual(c.body, c.want) {
 			t.Errorf("%s: body = %v, want %v", c.name, c.body, c.want)
-		}
-	}
-}
-
-// TestStorageAccountAccessTier checks that a request for a kind with an access
-// tier always carries one, which the API requires.
-func TestStorageAccountAccessTier(t *testing.T) {
-	p := accountPlugin(t)
-	tier := func(body map[string]any) any {
-		v, _ := plugins.Value(body, "properties.accessTier")
-		return v
-	}
-	cool := account("StorageV2", "Standard_LRS", map[string]any{"accessTier": "Cool"})
-	cases := []struct {
-		name   string
-		body   map[string]any
-		remote map[string]any
-		want   any
-	}{
-		{"StorageV2 create", account("StorageV2", "Standard_LRS", map[string]any{}), nil, "Hot"},
-		{"BlobStorage create", account("BlobStorage", "Standard_LRS", map[string]any{}), nil, "Hot"},
-		{"FileStorage create without properties", map[string]any{"kind": "FileStorage", "sku": map[string]any{"name": "Premium_LRS"}}, nil, "Hot"},
-		{"BlockBlobStorage has no tier", account("BlockBlobStorage", "Premium_LRS", map[string]any{}), nil, nil},
-		{"Storage has no tier", account("Storage", "Standard_LRS", map[string]any{}), nil, nil},
-		{"configured tier wins", account("StorageV2", "Standard_LRS", map[string]any{"accessTier": "Cold"}), cool, "Cold"},
-		{"update keeps the current tier", account("StorageV2", "Standard_LRS", map[string]any{}), cool, "Cool"},
-		{"upgrade from Storage gets the default", account("StorageV2", "Standard_LRS", map[string]any{}), account("Storage", "Standard_LRS", map[string]any{}), "Hot"},
-	}
-	for _, c := range cases {
-		p.PreparePut(&plugins.Put{Body: c.body, Update: c.remote != nil, Remote: c.remote})
-		if got := tier(c.body); got != c.want {
-			t.Errorf("%s: accessTier = %v, want %v", c.name, got, c.want)
 		}
 	}
 }

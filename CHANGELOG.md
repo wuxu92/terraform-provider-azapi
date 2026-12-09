@@ -2,10 +2,12 @@
 
 ENHANCEMENTS:
 
-- `azapi` provider: Support `enable_resource_plugins` feature flag (default `false`). When enabled, `azapi_resource` applies curated per-resource-type rules: plan-time validation of `name` and `body`, plan-time rejection of changes and property combinations the API refuses, replacement planning, warnings for ineffective settings and retired values, request adjustments the API requires, and suppression of differences in how Azure writes values back. The first plugin covers `Microsoft.KeyVault/vaults`. Can also be sourced from the `ARM_ENABLE_RESOURCE_PLUGINS` environment variable.
-- `azapi_resource`: Add an advisory resource plugin for `Microsoft.Storage/storageAccounts` (API versions 2023-05-01 and later).
+- `azapi` provider: Support the `resource_plugins` block (`enabled` defaults to `false`; can also be sourced from the `ARM_ENABLE_RESOURCE_PLUGINS` environment variable). When enabled, `azapi_resource` reports curated per-resource-type plan-time diagnostics: validation of `name` and `body`, changes and property combinations the API refuses, ineffective settings and retired values. Replacement planning, request adjustments and drift suppression apply only to resource types and effects listed in `allowed_effects`, and only to resources that set `resource_plugin = "full"`. `disabled_rules` turns off single rules by ID.
+- `azapi_resource`: Support the `resource_plugin` argument (`inherit`, `off` or `full`) that selects how the provider's resource plugin applies to the resource.
+- `azapi_resource`: Add a resource plugin for `Microsoft.KeyVault/vaults` (API versions 2019-09-01 and later, enforced through 2025-05-01).
+- `azapi_resource`: Add a resource plugin for `Microsoft.Storage/storageAccounts` (API versions 2023-05-01 and later, enforced through 2025-06-01).
 - `azapi_resource`: Add an advisory resource plugin for `Microsoft.Authorization/roleAssignments` (API versions 2020-04-01-preview and later).
-- `azapi_resource`: Add an enforced resource plugin for `Microsoft.KeyVault/vaults/accessPolicies` that fails the plan: the API has no GET for the type, so `azapi_resource` would retry reading it after the PUT until the create timeout. Set the access policies in `properties.accessPolicies` of the `Microsoft.KeyVault/vaults` resource instead.
+- `azapi_resource`: Add a resource plugin for `Microsoft.KeyVault/vaults/accessPolicies` that fails the plan: the API has no GET for the type, so `azapi_resource` would retry reading it after the PUT until the create timeout. Set the access policies in `properties.accessPolicies` of the `Microsoft.KeyVault/vaults` resource instead.
 - `azapi_resource`: Add an advisory resource plugin for `Microsoft.Network/expressRouteCircuits` (API versions 2018-08-01 and later).
 
 ## v2.14.0

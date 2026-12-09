@@ -7,15 +7,16 @@ import (
 )
 
 // StorageAccounts returns the plugin for Microsoft.Storage/storageAccounts.
-// largeFileSharesState is not ForceNew: the API disables it in place (seen live
-// with API version 2025-06-01).
+// Its rules were confirmed live with API version 2025-06-01.
+// largeFileSharesState is not ForceNew: the API disables it in place.
 func StorageAccounts() plugins.Plugin {
 	// Only these kinds have an access tier.
 	hasAccessTier := plugins.OneOf("kind", "BlobStorage", "FileStorage", "StorageV2")
 	return plugins.Plugin{
-		Type:     "Microsoft.Storage/storageAccounts",
-		Versions: plugins.From("2023-05-01"),
-		Enforce:  true,
+		Type:            "Microsoft.Storage/storageAccounts",
+		Versions:        plugins.From("2023-05-01"),
+		Enforce:         true,
+		VerifiedThrough: "2025-06-01",
 		Rules: plugins.Rules{
 			Validate: map[string][]plugins.Check{
 				"properties.networkAcls.ipRules[].value":                  {plugins.IPv4OrCIDR(plugins.MaxPrefix(30), plugins.PublicOnly())},
@@ -75,12 +76,14 @@ func StorageAccounts() plugins.Plugin {
 					Message: "cannot be true when `kind` is \"{kind}\": hierarchical namespace is only available for kinds [BlobStorage, BlockBlobStorage, StorageV2]",
 				},
 				{
+					ID:      "requirement:properties.isNfsV3Enabled:hns",
 					Path:    "properties.isNfsV3Enabled",
 					When:    plugins.Equal("properties.isNfsV3Enabled", true),
 					Then:    plugins.Equal("properties.isHnsEnabled", true),
 					Message: "cannot be true unless `properties.isHnsEnabled` is true",
 				},
 				{
+					ID:   "requirement:properties.isNfsV3Enabled:account",
 					Path: "properties.isNfsV3Enabled",
 					When: plugins.Equal("properties.isNfsV3Enabled", true),
 					Then: plugins.Or(
@@ -90,12 +93,14 @@ func StorageAccounts() plugins.Plugin {
 					Message: "cannot be true for a {sku.name} {kind} account: NFSv3 needs a Standard StorageV2 or a Premium BlockBlobStorage account",
 				},
 				{
+					ID:      "requirement:properties.enableExtendedGroups:nfs",
 					Path:    "properties.enableExtendedGroups",
 					When:    plugins.Equal("properties.enableExtendedGroups", true),
 					Then:    plugins.Equal("properties.isNfsV3Enabled", true),
 					Message: "cannot be true unless `properties.isNfsV3Enabled` is true",
 				},
 				{
+					ID:      "requirement:properties.enableExtendedGroups:https",
 					Path:    "properties.enableExtendedGroups",
 					When:    plugins.Equal("properties.enableExtendedGroups", true),
 					Then:    plugins.Equal("properties.supportsHttpsTrafficOnly", false),
@@ -181,11 +186,17 @@ func StorageAccounts() plugins.Plugin {
 				Values:  []string{"TLS1_0", "TLS1_1"},
 				Message: "Azure Storage no longer supports TLS 1.0 and 1.1; use TLS1_2",
 			}},
-			CustomizeDiff: checkAccountSkuChange,
-			// The API requires accessTier for these kinds.
-			PutDefaults: []plugins.PutDefault{{Path: "properties.accessTier", Value: "Hot", When: hasAccessTier}},
-			// The API rejects an encryption update without this property.
-			KeepRemote: []string{"properties.encryption.requireInfrastructureEncryption"},
+			CustomizeDiff: []plugins.CustomRule{{
+				ID:      "sku_change",
+				Path:    accountSkuNamePath,
+				Summary: "a tier change, or a replication change across the zonal boundary other than to its migration pair, replaces the account",
+				Replace: true,
+				Check:   checkAccountSkuChange,
+			}},
+			ResendImmutable: []plugins.RequestRule{{
+				Path:     "properties.encryption.requireInfrastructureEncryption",
+				Evidence: "seen live with API version 2025-06-01: the API rejects an update of properties.encryption that omits it",
+			}},
 			Equivalent: map[string]plugins.Equivalence{
 				"properties.networkAcls.bypass": plugins.CSVSetIgnoreCase(","),
 				"extendedLocation.name":         plugins.Location,

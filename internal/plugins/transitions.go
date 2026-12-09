@@ -91,7 +91,7 @@ func numberChange(op Op) ChangeMatch {
 	return func(prior, planned ValueState) bool {
 		a, okA := prior.Raw.(float64)
 		b, okB := planned.Raw.(float64)
-		return okA && okB && op(b, a)
+		return okA && okB && op.apply(b, a)
 	}
 }
 
@@ -110,7 +110,7 @@ func rankChange(order []string, op Op) ChangeMatch {
 	}
 	return func(prior, planned ValueState) bool {
 		from, to := rank(prior), rank(planned)
-		return from >= 0 && to >= 0 && op(float64(to), float64(from))
+		return from >= 0 && to >= 0 && op.apply(float64(to), float64(from))
 	}
 }
 
@@ -200,10 +200,20 @@ type transitionRule struct {
 
 // check applies the first transition matching the change of the property, or
 // allows the change when none matches. Nothing is checked when the property is
-// unchanged (see Plugin.same), or absent from both sides.
+// unchanged (see Plugin.same), absent from both sides, Hidden, or when the
+// value Azure has is not known (see Plugin.priorSide). A removal is a planned
+// side that omits a property the previous configuration set.
 func (r transitionRule) check(p *Plugin, d Diff, out *DiffResult) {
-	planned := valueState(lookupValue(d.Planned, r.path))
-	prior := valueState(d.priorValue(r.path))
+	plannedValue := lookupValue(d.Planned, r.path)
+	if IsHidden(plannedValue) {
+		return
+	}
+	priorValue, known := p.priorSide(d, r.path, r.raw)
+	if !known {
+		return
+	}
+	planned := valueState(plannedValue)
+	prior := valueState(priorValue)
 	prior.Creating = d.Prior == nil
 	switch {
 	case planned.Unknown:
@@ -211,7 +221,7 @@ func (r transitionRule) check(p *Plugin, d Diff, out *DiffResult) {
 		if prior.Set && p.same(r.raw, planned.Raw, prior.Raw) {
 			return
 		}
-	case prior.Set:
+	case prior.Set && lookupValue(d.Prior, r.path) != nil:
 		planned.Removed = true
 	default:
 		return
@@ -220,7 +230,8 @@ func (r transitionRule) check(p *Plugin, d Diff, out *DiffResult) {
 		if !t.matches(prior, planned) {
 			continue
 		}
-		finding := Finding{Path: r.raw, Message: strings.NewReplacer("{from}", prior.Value, "{to}", planned.Value).Replace(t.Message)}
+		finding := Finding{Rule: "transition:" + r.raw, Path: r.raw,
+			Message: strings.NewReplacer("{from}", prior.Value, "{to}", planned.Value).Replace(t.Message)}
 		switch t.Outcome {
 		case Reject:
 			out.Findings = append(out.Findings, finding)
@@ -273,17 +284,19 @@ type retirementRule struct {
 }
 
 // check reports a planned retired value on or after Since: an error when the
-// plan introduces it, a warning when the prior side already has it.
-func (r retirementRule) check(d Diff, today string, out *DiffResult) {
-	if r.Since > today {
+// plan introduces it, a warning when Azure already has it. today is the
+// evaluation date; when it is empty, only retirements without Since apply.
+func (r retirementRule) check(p *Plugin, d Diff, today string, out *DiffResult) {
+	if r.Since != "" && (today == "" || r.Since > today) {
 		return
 	}
 	planned, _ := lookupValue(d.Planned, r.path).(string)
 	if !equalFoldAny(planned, r.Values...) {
 		return
 	}
-	finding := Finding{Path: r.Path, Message: fmt.Sprintf("is %s, which is retired: %s", planned, r.Message)}
-	if prior, _ := d.priorValue(r.path).(string); strings.EqualFold(prior, planned) {
+	finding := Finding{Rule: "retired:" + r.Path, Path: r.Path, Message: fmt.Sprintf("is %s, which is retired: %s", planned, r.Message)}
+	prior, _ := p.priorSide(d, r.path, r.Path)
+	if s, _ := prior.(string); strings.EqualFold(s, planned) {
 		finding.Severity = Warning
 	}
 	out.Findings = append(out.Findings, finding)
