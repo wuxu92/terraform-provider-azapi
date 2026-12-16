@@ -43,8 +43,9 @@ Findings at `name`, `location`, `type` and `resource_plugin` are attached to tho
 | `path.go` | ARM JSON path syntax and `Value(doc, path)` |
 | `values.go` | Document helpers for `CustomizeDiff`: `String`, `IsUnknownAt`, `Findingf`, `Set`, `SetIfAbsent`, `Delete` |
 | `resolve.go` | `Resolve`: checks rules against one bicep definition |
-| `catalog/` | `Registry`, which collects the plugins of every service; `RulesMarkdown`, the generated rule reference; the resolve-gate and docs tests |
-| `services/<service>/` | The plugins of one Azure resource provider: `registration.go` with `Plugins()`, and one file per ARM type, e.g. `services/keyvault/vaults.go` |
+| `acceptance/` | The acceptance-test framework: `Suite`, `Case`, the `Script` builders, `Evidence`, `Run` (live) and `RequireCoverage` (offline gate). Test-only; the provider must not import it |
+| `catalog/` | `Registry`, which collects the plugins of every service; `RulesMarkdown`, the generated rule reference; the resolve-gate, docs and acceptance-registration tests |
+| `services/<service>/` | The plugins of one Azure resource provider: `registration.go` with `Plugins()`, one file per ARM type, e.g. `services/keyvault/vaults.go`, and next to it the type's acceptance suite, e.g. `vaults_test.go` |
 | `../services/azapi_resource_plugins.go` | The adapter: activation, document building, diagnostics, remote values and ownership in private state, drift options |
 | `../provider/resource_plugins.go` | The provider `resource_plugins` attribute and its `Policy` |
 | `../tools/genplugindocs` | Writes the rule reference into the guide (`go generate`) |
@@ -139,7 +140,7 @@ For anything else, use `CheckFunc(func(v any) error)`. A check's error message m
 - **Literals:** every `OneOfIgnoreCase` and `DelimitedOneOfIgnoreCase` check must accept every string literal that bicep declares at that path, and every `KnownValues` path must declare at least one. To forbid a value that bicep declares, use `Forbid`.
 - **Defaults:** every `Defaults` value must be accepted by the bicep type at its path (kind, literals, integer bounds).
 - **Coverage:** the plugins of a type must match at least one embedded version.
-- **Not checked:** paths used inside `CustomizeDiff`. Cover them with unit tests.
+- **Not checked:** paths used inside `CustomizeDiff`. Cover each branch with an acceptance case.
 
 When the gate fails, fix the rule; move a rule that only some versions support into a `Versioned` set; or narrow the range by moving `From` or setting `Until`. Don't skip versions or weaken the test.
 
@@ -154,19 +155,43 @@ When the gate fails, fix the rule; move a rule that only some versions support i
    - Never import Terraform framework packages.
 4. **Pick the range.** Set `Versions` to the oldest version in which the plugin's `Rules` hold, and leave it open. Put rules on a property added later in a `Versioned` set starting at the version that adds it. For a behavior that changed, put the old rules in a set ending at that version and the new ones in a set starting there. Older versions then keep every rule that still applies to them.
 5. **Register the plugin.** Add `<Type>()` to `Plugins()` in `services/<service>/registration.go`. For a new service, create that file, with the package doc comment, and add `<service>.Plugins()` to `Registry` in `catalog/catalog.go`.
-6. **Write unit tests in `internal/plugins/services/<service>/<type>_test.go`** (package `<service>_test`). Get the plugin with `plugins.NewRegistry(...)` and then `Lookup`, and write table tests:
-   - `Validate`: a valid document gives no findings; each invalid document gives the expected finding path. Pass the definition from `azure.GetResourceDefinition` so `KnownValues` checks run.
-   - `PlanDiff`: create (`Prior` nil), unchanged, changed, removed, `null`, `Unknown`, `Remote` nil (no replacement), and `Remote` for rules that read it.
-   - `PreparePut`: create (`Update` false, `Remote` nil) and update (`Update` true), with and without `Owned` for `ClearOnRemove`.
-   - `Equivalent` and `ListKeys`: `utils.UpdateObject` of the configured and remote bodies returns the configured body.
-7. **Add an acceptance test.** Add `TestAccGenericResource_resourcePlugins<Type>`, named after the `<Type>()` function, to `internal/services/azapi_resource_plugins_test.go`, with these steps:
-   - Plan-only with plugins off: the plan succeeds.
-   - Plan-only with plugins on: an enforced plugin reports the expected errors; an advisory plugin's plan succeeds, because its findings are warnings.
-   - Real applies with `resource_plugin = "full"` and the effects allowed, for request rules and update behavior. Configure values Azure writes back differently, so the test framework's empty-plan check after each apply covers the drift rules.
-
-   This test creates billable Azure resources, so only a human with credentials runs it.
+6. **Write the acceptance suite in `internal/plugins/services/<service>/<type>_test.go`** (package `<service>_test`) for an enforced plugin; see [Acceptance tests](#acceptance-tests). Declare `func <type>Suite() acceptance.Suite` and `func TestAcc<Type>(t *testing.T) { acceptance.Run(t, <type>Suite()) }`, and pass every suite of the service to `acceptance.RequireCoverage(t, <service>.Plugins(), ...)` in `TestPluginCoverage` in `coverage_test.go`. An advisory plugin keeps plain unit tests until it is enforced.
+7. **Run the suite live** before setting `Enforce` or moving `VerifiedThrough` (see [Acceptance tests](#acceptance-tests)). It creates billable Azure resources, so only a human with credentials runs it.
 8. **Update the docs.** In `docs/guides/feature_resource_plugins.md` under "Covered resource types", add `### <ARM type> (API versions <From> and later, enforced through <VerifiedThrough>|advisory)` with the subsections Validation, Plan-time checks, Replacement, Request adjustments and Drift. Run `go generate` (or `go run ./internal/tools/genplugindocs`) to update the rule reference; `TestGuideRuleReference` fails until you do. Add a `CHANGELOG.md` entry under `ENHANCEMENTS`.
-9. **Verify** with `go test ./internal/plugins/...`, which includes the resolve gate and the docs test.
+9. **Verify** with `go test ./internal/plugins/...`, which includes the resolve gate, the docs test and the acceptance coverage gate.
+
+## Acceptance tests
+
+Every rule of every enforced plugin is verified against Azure by switching it off and on. A suite (`acceptance.Suite`) holds the plugin declaration, a `Fixture` (the resource envelope, e.g. `kind` and `sku`, and HCL for dependencies) and `Case`s. Each case names the rule IDs it exercises and a `Script`:
+
+| Script | On (the rules enabled) | Off (`disabled_rules` lists the case's rules) |
+|---|---|---|
+| `FlagsOnCreate`, `WarnsOnCreate` | the plan reports an error / warning naming the rules and containing `expect` | the plan is clean; the `Evidence` applies with schema validation off |
+| `RejectsChange`, `WarnsOnChange` | the same for an update from `from` to `to` | the same |
+| `ReplacesOnChange` | the update is planned as a replacement (`.Saying(fragment)` checks its message) | the plan updates in place; the `Evidence` applies it |
+| `KeepsInPlace` | the update is planned in place: a default or an allowed transition | – |
+| `Preserves`, `Resends`, `Omits`, `Clears`, `SendsOnCreate` | the plan reports the request edit; the apply succeeds and the `RemoteCheck`s hold on a GET | the `Evidence` applies the same body without the edit |
+| `NoDrift` | the remote body (the `RemoteCheck`s, on a GET) plans no change | the refresh plan is not empty |
+| `NoDiff` | another client writes `from` (schema validation off); planning `to`, an equivalent spelling, plans no change | the plan is not empty |
+
+azapi plans no update for a body that only adds or removes what Azure already returns, so the `to` of an update script must also change another property for the request to be sent.
+
+`Evidence` states what Azure does without the rule: `AzureRejects(pattern)` (the apply fails with a matching error), `AzureIgnores(checks...)` (the apply succeeds but Azure keeps other values, so the refresh plan is not empty), `AzureAccepts(checks...)`, or, for warnings only, `NoEvidence(reason)`. Values that the live configuration computes, such as the tenant ID, are written `acceptance.Expr("<terraform expression>", <offline value>)`. Build them from values known at plan time (`data.azapi_client_config.current.subscription_id`, a resource's `name`): a value known only after apply hides the property from the plugin's plan, and its offline value must then be `plugins.Unknown`. A case with `Offline: "<reason>"` is evaluated offline only, for states Azure can no longer produce (a retired kind, a value unknown until apply). A case with `Expensive: true` runs live only with `ARM_PLUGIN_ACC_EXPENSIVE=1`. Every suite also gets a generated `gating` case for `resource_plugins.enabled`, `resource_plugin = "off"`, the inherited mode and an unknown disabled rule.
+
+**Offline gate.** `go test ./internal/plugins/...` runs `TestPluginCoverage` for each service and `catalog/acceptance_test.go`. `RequireCoverage` fails when:
+
+- an enforced plugin has no suite, or a rule of a verified piece has no case;
+- a case's documents, evaluated offline with the rules on, off and with schema validation off, do not behave as its script says, including azapi's embedded schema validation of every body a live step plans;
+- a mutant of the plugin passes every case. Mutants remove one `Validate` check, `Transitions` entry, `Retired` value, `Defaults` entry or `Versioned` set at a time. A mutant that survives is a missing case, or a declaration with no observable effect, which should be removed.
+
+**Live run.** Live tests skip unless both `TF_ACC=1` and `ARM_PLUGIN_ACC=1` are set, so `make testacc` doesn't create plugin resources:
+
+```sh
+TF_ACC=1 ARM_PLUGIN_ACC=1 ARM_TEST_LOCATION=eastus \
+  go test ./internal/plugins/services/keyvault -run 'TestAccVaults/plan' -v -timeout 3h
+```
+
+Subtests are grouped by tier: `plan` (no resource of the type is created), `lifecycle`, `expensive` and `gating`. Each step's diagnostics are recorded from the provider server and compared with the case's expectations; each apply is followed by an ARM GET for the `RemoteCheck`s.
 
 ## Limits
 

@@ -51,7 +51,6 @@ func StorageAccounts() plugins.Plugin {
 				"properties.encryption.services.table.keyType":          "Service",
 				"properties.isHnsEnabled":                               false,
 				"properties.isNfsV3Enabled":                             false,
-				"properties.supportsHttpsTrafficOnly":                   true,
 			},
 			ForceNew: []string{
 				"extendedLocation.name",
@@ -170,7 +169,6 @@ func StorageAccounts() plugins.Plugin {
 					{To: plugins.IsUnknownValue, Outcome: plugins.Allow},
 					{From: plugins.Unset, To: plugins.IsNot("Disabled", "Unlocked"), Outcome: plugins.Reject,
 						Message: "must be Disabled or Unlocked when the policy is first set, got \"{to}\"; set Unlocked first, then Locked"},
-					{From: plugins.Unset, Outcome: plugins.Allow},
 					{From: plugins.Is("Locked"), Outcome: plugins.Replace,
 						Message: "cannot change from Locked to {to} in place, so the resource must be replaced"},
 					{From: plugins.IsNot("Unlocked"), To: plugins.Is("Locked"), Outcome: plugins.Reject,

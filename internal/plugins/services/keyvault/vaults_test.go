@@ -1,252 +1,333 @@
 package keyvault_test
 
 import (
-	"reflect"
+	"fmt"
+	"strings"
 	"testing"
 
-	"github.com/Azure/terraform-provider-azapi/internal/azure"
-	aztypes "github.com/Azure/terraform-provider-azapi/internal/azure/types"
 	"github.com/Azure/terraform-provider-azapi/internal/plugins"
+	"github.com/Azure/terraform-provider-azapi/internal/plugins/acceptance"
 	"github.com/Azure/terraform-provider-azapi/internal/plugins/services/keyvault"
-	"github.com/Azure/terraform-provider-azapi/utils"
 )
 
-func vaultPlugin(t *testing.T) *plugins.Plugin {
-	t.Helper()
-	r, err := plugins.NewRegistry(keyvault.Vaults())
-	if err != nil {
-		t.Fatalf("NewRegistry: %v", err)
+type M = acceptance.M
+
+var (
+	tenantID = acceptance.Expr("data.azapi_client_config.current.tenant_id", "72031ed9-9b48-4bb7-804a-0d1a2a44e7be")
+	objectID = acceptance.Expr("data.azapi_client_config.current.object_id", "026783dd-f731-44d5-8abd-ddf562c33b40")
+)
+
+// vault returns a vault body: valid properties with set applied, a nil value
+// removing the property.
+func vault(set M) M {
+	properties := M{
+		"tenantId":                  tenantID,
+		"sku":                       M{"family": "A", "name": "standard"},
+		"softDeleteRetentionInDays": 7,
+		"accessPolicies":            []any{},
 	}
-	return r.Lookup("Microsoft.KeyVault/vaults", "2025-05-01")
-}
-
-func vaultDefinition(t *testing.T, version string) *aztypes.ResourceType {
-	t.Helper()
-	def, err := azure.GetResourceDefinition("Microsoft.KeyVault/vaults", version)
-	if err != nil || def == nil {
-		t.Fatalf("loading definition %s: %v", version, err)
+	for k, v := range set {
+		if v == nil {
+			delete(properties, k)
+		} else {
+			properties[k] = v
+		}
 	}
-	return def
+	return M{"properties": properties}
 }
 
-func vault(name string, properties map[string]any) map[string]any {
-	return map[string]any{"name": name, "location": "eastus2", "properties": properties}
+// policy is an access policy for the test client.
+func policy(permissions M) M {
+	return M{"tenantId": tenantID, "objectId": objectID, "permissions": permissions}
 }
 
-func TestVaultValidate(t *testing.T) {
-	p := vaultPlugin(t)
-	valid := func() map[string]any {
-		return map[string]any{
-			"tenantId":                  "72031ed9-9b48-4bb7-804a-0d1a2a44e7be",
-			"sku":                       map[string]any{"family": "A", "name": "standard"},
-			"softDeleteRetentionInDays": 7.0,
-			"enablePurgeProtection":     true,
-			"networkAcls": map[string]any{
-				"defaultAction": "Deny",
-				"bypass":        "AzureServices",
-				"ipRules":       []any{map[string]any{"value": "203.0.113.0/24"}},
-				"virtualNetworkRules": []any{map[string]any{
-					"id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Network/virtualNetworks/vnet/subnets/default",
-				}},
+func acls(set M) M {
+	out := M{"defaultAction": "Deny", "bypass": "AzureServices"}
+	for k, v := range set {
+		out[k] = v
+	}
+	return out
+}
+
+const subscriptionPath = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Network/virtualNetworks/vnet"
+
+// subnetTemplate declares a virtual network of two subnets with the Key
+// Vault service endpoint, for virtual network rules. The subnets are part of
+// the network: as resources of their own, they would be deleted in parallel,
+// which Azure refuses.
+func subnetTemplate(d acceptance.Data) string {
+	return `
+resource "azapi_resource" "vnet" {
+  type      = "Microsoft.Network/virtualNetworks@2024-05-01"
+  parent_id = azapi_resource.resourceGroup.id
+  name      = "acctestvnet-` + d.RandomString + `"
+  location  = azapi_resource.resourceGroup.location
+  body = {
+    properties = {
+      addressSpace = { addressPrefixes = ["10.0.0.0/16"] }
+      subnets = [for i in range(2) : {
+        name = "subnet${i}"
+        properties = {
+          addressPrefix    = "10.0.${i}.0/24"
+          serviceEndpoints = [{ service = "Microsoft.KeyVault" }]
+        }
+      }]
+    }
+  }
+}
+`
+}
+
+func vaultsSuite() acceptance.Suite {
+	return acceptance.Suite{
+		Plugin:  keyvault.Vaults(),
+		Fixture: acceptance.Fixture{Location: true},
+		Gating:  vault(M{"enablePurgeProtection": false}),
+		Cases: []acceptance.Case{
+			{
+				Name: "nameTooShort", Rules: []string{"validate:name"}, ResourceName: "kv",
+				Script: acceptance.FlagsOnCreate(vault(nil), "characters long", acceptance.AzureRejects(`VaultNameNotValid`)),
 			},
-			"accessPolicies": []any{map[string]any{
-				"tenantId": "72031ed9-9b48-4bb7-804a-0d1a2a44e7be",
-				"objectId": "026783dd-f731-44d5-8abd-ddf562c33b40",
-				"permissions": map[string]any{
-					"keys":    []any{"get", "List", "all", "GetRotationPolicy"},
-					"secrets": []any{"Get", "set"},
+			{
+				Name: "nameTooLong", Rules: []string{"validate:name"}, ResourceName: "acctest{rand}0123456789012",
+				Script: acceptance.FlagsOnCreate(vault(nil), "characters long", acceptance.AzureRejects(`VaultNameNotValid`)),
+			},
+			{
+				Name: "nameStartsWithDigit", Rules: []string{"validate:name"}, ResourceName: "1kv{rand}",
+				Script: acceptance.FlagsOnCreate(vault(nil), "must start with a letter", acceptance.AzureRejects(`VaultNameNotValid`)),
+			},
+			{
+				Name: "nameConsecutiveHyphens", Rules: []string{"validate:name"}, ResourceName: "kv--{rand}",
+				Script: acceptance.FlagsOnCreate(vault(nil), "non-consecutive hyphens", acceptance.AzureRejects(`VaultNameNotValid`)),
+			},
+			{
+				Name: "nameEndsWithHyphen", Rules: []string{"validate:name"}, ResourceName: "kv{rand}-",
+				Script: acceptance.FlagsOnCreate(vault(nil), "end with a letter or digit", acceptance.AzureRejects(`VaultNameNotValid`)),
+			},
+			{
+				Name: "skuFamilyUnknown", Rules: []string{"validate:properties.sku.family"},
+				Script: acceptance.WarnsOnCreate(vault(M{"sku": M{"family": "B", "name": "standard"}}), `"B"`,
+					acceptance.AzureRejects(`The key vault sku is invalid`)),
+			},
+			{
+				Name: "retentionBelowRange", Rules: []string{"validate:properties.softDeleteRetentionInDays"},
+				Script: acceptance.FlagsOnCreate(vault(M{"softDeleteRetentionInDays": 6}), "between 7 and 90",
+					acceptance.AzureRejects(`must be greater or equal than '7' but less or equal than '90'`)),
+			},
+			{
+				Name: "retentionAboveRange", Rules: []string{"validate:properties.softDeleteRetentionInDays"},
+				Script: acceptance.FlagsOnCreate(vault(M{"softDeleteRetentionInDays": 91}), "between 7 and 90",
+					acceptance.AzureRejects(`must be greater or equal than '7' but less or equal than '90'`)),
+			},
+			{
+				Name: "purgeProtectionFalse", Rules: []string{"validate:properties.enablePurgeProtection"},
+				Script: acceptance.FlagsOnCreate(vault(M{"enablePurgeProtection": false}), "purge protection can only be enabled",
+					acceptance.AzureRejects(`enablePurgeProtection.{0,4} cannot be set to false`)),
+			},
+			{
+				Name: "defaultActionUnknown", Rules: []string{"validate:properties.networkAcls.defaultAction"},
+				Script: acceptance.WarnsOnCreate(vault(M{"networkAcls": acls(M{"defaultAction": "Block"})}), `"Block"`,
+					acceptance.AzureRejects(`Invalid value of properties.networkAcls.defaultAction`)),
+			},
+			{
+				Name: "bypassUnknown", Rules: []string{"validate:properties.networkAcls.bypass"},
+				Script: acceptance.WarnsOnCreate(vault(M{"networkAcls": acls(M{"bypass": "Everything"})}), `"Everything"`,
+					acceptance.AzureRejects(`Invalid value of properties.networkAcls.bypass`)),
+			},
+			{
+				Name: "ipRulePrivate", Rules: []string{"validate:properties.networkAcls.ipRules[].value"},
+				Script: acceptance.FlagsOnCreate(vault(M{"networkAcls": acls(M{"ipRules": []any{M{"value": "10.0.0.0/24"}}})}), "private",
+					acceptance.AzureRejects(`ipRules\[0\].value: 10.0.0.0/24 belongs to forbidden range`)),
+			},
+			{
+				Name: "ipRuleIPv6", Rules: []string{"validate:properties.networkAcls.ipRules[].value"},
+				Script: acceptance.FlagsOnCreate(vault(M{"networkAcls": acls(M{"ipRules": []any{M{"value": "2001:db8::/32"}}})}), "IPv4",
+					acceptance.AzureRejects(`Invalid IPv4 address`)),
+			},
+			{
+				Name: "virtualNetworkRuleNotSubnet", Rules: []string{"validate:properties.networkAcls.virtualNetworkRules[].id"},
+				Script: acceptance.FlagsOnCreate(vault(M{"networkAcls": acls(M{"virtualNetworkRules": []any{M{"id": subscriptionPath}}})}),
+					"Microsoft.Network/virtualNetworks/subnets", acceptance.AzureRejects(`Invalid value found at properties.networkAcls.virtualNetworkRules\[0\].id`)),
+			},
+			{
+				Name: "tooManyAccessPolicies", Rules: []string{"validate:properties.accessPolicies"},
+				Script: acceptance.FlagsOnCreate(vault(M{"accessPolicies": policies(1025)}), "1024",
+					acceptance.AzureRejects(`maximum number of access policy entries is 1024`)),
+			},
+			{
+				Name: "objectIDNotUUID", Rules: []string{"validate:properties.accessPolicies[].objectId"},
+				Script: acceptance.FlagsOnCreate(vault(M{"accessPolicies": []any{M{
+					"tenantId": tenantID, "objectId": "my-app", "permissions": M{"keys": []any{"Get"}},
+				}}}), "UUID", acceptance.AzureRejects(`Invalid value found at accessPolicies\[0\].ObjectId`)),
+			},
+			{
+				Name: "keyPermissionUnknown", Rules: []string{"validate:properties.accessPolicies[].permissions.keys[]"},
+				Script: acceptance.WarnsOnCreate(vault(M{"accessPolicies": []any{policy(M{"keys": []any{"Get", "Fly"}})}}), `"Fly"`,
+					acceptance.AzureRejects(`invalid value was provided for 'accessPolicies\[0\].Permissions.keys'`)),
+			},
+			{
+				Name: "secretPermissionUnknown", Rules: []string{"validate:properties.accessPolicies[].permissions.secrets[]"},
+				Script: acceptance.WarnsOnCreate(vault(M{"accessPolicies": []any{policy(M{"secrets": []any{"Fly"}})}}), `"Fly"`,
+					acceptance.AzureRejects(`invalid value was provided for 'accessPolicies\[0\].Permissions.secrets'`)),
+			},
+			{
+				Name: "certificatePermissionUnknown", Rules: []string{"validate:properties.accessPolicies[].permissions.certificates[]"},
+				Script: acceptance.WarnsOnCreate(vault(M{"accessPolicies": []any{policy(M{"certificates": []any{"Fly"}})}}), `"Fly"`,
+					acceptance.AzureRejects(`invalid value was provided for 'accessPolicies\[0\].Permissions.certificates'`)),
+			},
+			{
+				Name: "storagePermissionUnknown", Rules: []string{"validate:properties.accessPolicies[].permissions.storage[]"},
+				Script: acceptance.WarnsOnCreate(vault(M{"accessPolicies": []any{policy(M{"storage": []any{"Fly"}})}}), `"Fly"`,
+					acceptance.AzureRejects(`invalid value was provided for 'accessPolicies\[0\].Permissions.storage'`)),
+			},
+			{
+				Name: "rbacIgnoresAccessPolicies", Rules: []string{"requirement:properties.accessPolicies"},
+				Script: acceptance.WarnsOnCreate(vault(M{
+					"enableRbacAuthorization": true,
+					"accessPolicies":          []any{policy(M{"keys": []any{"Get"}})},
+				}), "is ignored by Azure", acceptance.NoEvidence("Azure stores the policies and returns them; it only stops enforcing them")),
+			},
+			{
+				Name: "retentionIsFixed", Rules: []string{"transition:properties.softDeleteRetentionInDays"},
+				Script: acceptance.RejectsChange(vault(nil), vault(M{"softDeleteRetentionInDays": 30}), "cannot change from 7 to 30",
+					acceptance.AzureRejects(`"softDeleteRetentionInDays\\" has been set already and it can't be modified`)),
+			},
+			{
+				Name: "retentionUnknownUntilApply", Rules: []string{"transition:properties.softDeleteRetentionInDays"},
+				Offline: "a value unknown until apply needs a resource replaced on every plan, which never converges",
+				Script:  acceptance.KeepsInPlace(vault(nil), vault(M{"softDeleteRetentionInDays": acceptance.Expr("terraform_data.retention.output", plugins.Unknown)})),
+			},
+			{
+				Name: "createSendsAccessPolicies", Rules: []string{"required_on_create:properties.accessPolicies"},
+				Script: acceptance.SendsOnCreate(vault(M{"accessPolicies": nil}), acceptance.AzureRejects(`The parameter accessPolicies is not specified`),
+					acceptance.RemoteLen("properties.accessPolicies", 0)),
+			},
+			{
+				Name: "updatePreservesAccessPolicies", Rules: []string{"preserve_children:properties.accessPolicies"},
+				Script: acceptance.Preserves(
+					vault(M{"accessPolicies": []any{policy(M{"keys": []any{"Get"}})}}),
+					vault(M{"accessPolicies": nil, "enabledForDeployment": true}),
+					acceptance.AzureRejects(`The parameter accessPolicies is not specified`),
+					acceptance.RemoteLen("properties.accessPolicies", 1),
+					acceptance.Remote("properties.enabledForDeployment", true),
+				),
+			},
+			{
+				Name: "updateOmitsCreateMode", Rules: []string{"omit_on_update:properties.createMode"},
+				Script: acceptance.Omits(
+					vault(nil),
+					vault(M{"createMode": "recover", "enabledForDeployment": true}),
+					acceptance.AzureIgnores(acceptance.Remote("properties.enabledForDeployment", false)),
+					acceptance.Remote("properties.enabledForDeployment", true),
+				),
+			},
+			{
+				// Azure returns sku.name as written, so another client's
+				// "Standard" stays "Standard".
+				Name: "skuNameCasing", Rules: []string{"equivalent:properties.sku.name"},
+				Script: acceptance.NoDiff(vault(M{"sku": M{"family": "A", "name": "Standard"}}), vault(nil),
+					acceptance.Remote("properties.sku.name", "Standard")),
+			},
+			{
+				Name: "networkAclsWrittenDifferently",
+				Rules: []string{
+					"equivalent:properties.networkAcls.defaultAction",
+					"equivalent:properties.networkAcls.bypass",
+					"equivalent:properties.networkAcls.ipRules[].value",
 				},
-			}},
-		}
-	}
-
-	def := vaultDefinition(t, "2025-05-01")
-	if findings := p.Validate(vault("kv-demo-01", valid()), def); len(findings) != 0 {
-		t.Fatalf("valid vault: unexpected findings %v", findings)
-	}
-
-	cases := []struct {
-		name      string
-		vaultName string
-		mutate    func(map[string]any)
-		wantPath  string
-	}{
-		{"name too short", "kv", nil, "name"},
-		{"name consecutive hyphens", "kv--demo", nil, "name"},
-		{"name ends with hyphen", "kv-demo-", nil, "name"},
-		{"name starts with digit", "1kvdemo", nil, "name"},
-		{"retention above range", "kvdemo", func(p map[string]any) { p["softDeleteRetentionInDays"] = 91.0 }, "properties.softDeleteRetentionInDays"},
-		{"purge protection false", "kvdemo", func(p map[string]any) { p["enablePurgeProtection"] = false }, "properties.enablePurgeProtection"},
-		{"ipv6 ip rule", "kvdemo", func(p map[string]any) {
-			p["networkAcls"].(map[string]any)["ipRules"] = []any{map[string]any{"value": "2001:db8::/32"}}
-		}, "properties.networkAcls.ipRules[0].value"},
-		{"private ip rule", "kvdemo", func(p map[string]any) {
-			p["networkAcls"].(map[string]any)["ipRules"] = []any{map[string]any{"value": "10.0.0.0/24"}}
-		}, "properties.networkAcls.ipRules[0].value"},
-		{"virtual network rule not a subnet", "kvdemo", func(p map[string]any) {
-			p["networkAcls"].(map[string]any)["virtualNetworkRules"] = []any{map[string]any{
-				"id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Network/virtualNetworks/vnet",
-			}}
-		}, "properties.networkAcls.virtualNetworkRules[0].id"},
-		{"too many access policies", "kvdemo", func(p map[string]any) {
-			p["accessPolicies"] = make([]any, 1025)
-		}, "properties.accessPolicies"},
-		{"unknown key permission", "kvdemo", func(p map[string]any) {
-			policy := p["accessPolicies"].([]any)[0].(map[string]any)
-			policy["permissions"].(map[string]any)["keys"] = []any{"Get", "Fly"}
-		}, "properties.accessPolicies[0].permissions.keys[1]"},
-		{"object id not a uuid", "kvdemo", func(p map[string]any) {
-			p["accessPolicies"].([]any)[0].(map[string]any)["objectId"] = "my-app"
-		}, "properties.accessPolicies[0].objectId"},
-	}
-	for _, c := range cases {
-		properties := valid()
-		if c.mutate != nil {
-			c.mutate(properties)
-		}
-		findings := p.Validate(vault(c.vaultName, properties), def)
-		if len(findings) != 1 || findings[0].Path != c.wantPath {
-			t.Errorf("%s: findings = %v, want one at %s", c.name, findings, c.wantPath)
-		}
-	}
-
-	// 2021-10-01 does not declare the rotation permissions, which the plugin
-	// accepts in every version.
-	keys := func(permissions ...any) map[string]any {
-		return vault("kvdemo", map[string]any{"accessPolicies": []any{map[string]any{"permissions": map[string]any{"keys": permissions}}}})
-	}
-	if findings := p.Validate(keys("Rotate", "GetRotationPolicy", "Get"), vaultDefinition(t, "2021-10-01")); len(findings) != 0 {
-		t.Errorf("rotation permissions on 2021-10-01: findings %v, want none", findings)
-	}
-	if findings := p.Validate(keys("Fly"), vaultDefinition(t, "2021-10-01")); len(findings) != 1 {
-		t.Errorf("unknown permission on 2021-10-01: findings %v, want one", findings)
+				Script: acceptance.NoDrift(
+					vault(M{"networkAcls": M{
+						"defaultAction": "deny",
+						"bypass":        "azureservices",
+						"ipRules":       []any{M{"value": "203.0.113.4"}, M{"value": "198.51.100.0/24"}},
+					}}),
+					acceptance.Remote("properties.networkAcls.defaultAction", "Deny"),
+					acceptance.Remote("properties.networkAcls.bypass", "AzureServices"),
+					acceptance.Remote("properties.networkAcls.ipRules", []any{M{"value": "203.0.113.4/32"}, M{"value": "198.51.100.0/24"}}),
+				),
+			},
+			{
+				// Azure keeps the order written, so a reordered configuration
+				// would otherwise update the vault.
+				Name: "ipRulesReordered", Rules: []string{"list_keys:properties.networkAcls.ipRules"},
+				Script: acceptance.NoDiff(
+					vault(M{"networkAcls": acls(M{"ipRules": []any{M{"value": "203.0.113.4/32"}, M{"value": "198.51.100.0/24"}}})}),
+					vault(M{"networkAcls": acls(M{"ipRules": []any{M{"value": "198.51.100.0/24"}, M{"value": "203.0.113.4/32"}}})}),
+					acceptance.Remote("properties.networkAcls.ipRules", []any{M{"value": "203.0.113.4/32"}, M{"value": "198.51.100.0/24"}}),
+				),
+			},
+			{
+				Name:     "virtualNetworkRulesWrittenDifferently",
+				Template: subnetTemplate,
+				Rules:    []string{"equivalent:properties.networkAcls.virtualNetworkRules[].id"},
+				Script: acceptance.NoDrift(
+					vault(M{"networkAcls": acls(M{"virtualNetworkRules": []any{subnetRule("upper", 0)}})}),
+					acceptance.Remote("properties.networkAcls.virtualNetworkRules", []any{subnetRule("lower", 0)}),
+				),
+			},
+			{
+				Name:     "virtualNetworkRulesReordered",
+				Template: subnetTemplate,
+				Rules:    []string{"list_keys:properties.networkAcls.virtualNetworkRules"},
+				Script: acceptance.NoDiff(
+					vault(M{"networkAcls": acls(M{"virtualNetworkRules": []any{subnetRule("lower", 0), subnetRule("lower", 1)}})}),
+					vault(M{"networkAcls": acls(M{"virtualNetworkRules": []any{subnetRule("lower", 1), subnetRule("lower", 0)}})}),
+					acceptance.Remote("properties.networkAcls.virtualNetworkRules", []any{subnetRule("lower", 0), subnetRule("lower", 1)}),
+				),
+			},
+			{
+				// Azure returns permissions as written, in the order written.
+				Name: "permissionsWrittenDifferently",
+				Rules: []string{
+					"equivalent:properties.accessPolicies[].permissions.keys",
+					"equivalent:properties.accessPolicies[].permissions.secrets",
+					"equivalent:properties.accessPolicies[].permissions.certificates",
+					"equivalent:properties.accessPolicies[].permissions.storage",
+				},
+				Script: acceptance.NoDiff(
+					vault(M{"accessPolicies": []any{policy(M{
+						"keys":         []any{"Get", "List"},
+						"secrets":      []any{"Get", "List"},
+						"certificates": []any{"Get", "List"},
+						"storage":      []any{"Get", "List"},
+					})}}),
+					vault(M{"accessPolicies": []any{policy(M{
+						"keys":         []any{"list", "get"},
+						"secrets":      []any{"list", "get"},
+						"certificates": []any{"list", "get"},
+						"storage":      []any{"list", "get"},
+					})}}),
+					acceptance.Remote("properties.accessPolicies[0].permissions.keys", []any{"Get", "List"}),
+					acceptance.Remote("properties.accessPolicies[0].permissions.storage", []any{"Get", "List"}),
+				),
+			},
+		},
 	}
 }
 
-func TestVaultRetentionIsFixed(t *testing.T) {
-	p := vaultPlugin(t)
-	retention := func(v any) map[string]any {
-		return vault("kvdemo", map[string]any{"softDeleteRetentionInDays": v})
+// subnetRule is a virtual network rule for subnet i of the template, its ID
+// passed through the Terraform function fn ("upper" or "lower").
+func subnetRule(fn string, i int) M {
+	id := fmt.Sprintf("/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/acctestRG-plugin-1234567890/providers/Microsoft.Network/virtualNetworks/acctestvnet-offln/subnets/subnet%d", i)
+	if fn == "upper" {
+		id = strings.ToUpper(id)
+	} else {
+		id = strings.ToLower(id)
 	}
-	remote := map[string]any{"properties": map[string]any{"softDeleteRetentionInDays": 90.0}}
-	cases := []struct {
-		name                   string
-		prior, planned, remote map[string]any
-		reject                 bool
-	}{
-		{"create", nil, retention(30.0), nil, false},
-		{"unchanged", retention(7.0), retention(7.0), remote, false},
-		{"changed", retention(7.0), retention(30.0), nil, true},
-		{"unknown", retention(7.0), retention(plugins.Unknown), nil, false},
-		{"no longer configured", retention(7.0), vault("kvdemo", map[string]any{}), nil, false},
-		{"set outside the configuration", vault("kvdemo", map[string]any{}), retention(30.0), remote, true},
-		{"never set", vault("kvdemo", map[string]any{}), retention(30.0), map[string]any{}, false},
-	}
-	for _, c := range cases {
-		got := p.PlanDiff(plugins.Diff{Prior: c.prior, Planned: c.planned, Remote: c.remote})
-		if (len(got.Findings) != 0) != c.reject || len(got.Replace) != 0 {
-			t.Errorf("%s: PlanDiff = %+v, want reject=%v and no replacement", c.name, got, c.reject)
-		}
-	}
-	got := p.RemoteDocument(map[string]any{"id": "x", "properties": map[string]any{"softDeleteRetentionInDays": 90.0, "tenantId": "t"}})
-	if !reflect.DeepEqual(got, remote) {
-		t.Errorf("RemoteDocument = %v, want %v", got, remote)
+	return M{
+		"id":                               acceptance.Expr(fmt.Sprintf(`%s("${azapi_resource.vnet.id}/subnets/subnet%d")`, fn, i), id),
+		"ignoreMissingVnetServiceEndpoint": false,
 	}
 }
 
-func TestVaultRBACIgnoresAccessPolicies(t *testing.T) {
-	p := vaultPlugin(t)
-	got := p.PlanDiff(plugins.Diff{Planned: vault("kvdemo", map[string]any{
-		"enableRbacAuthorization": true,
-		"accessPolicies":          []any{map[string]any{"objectId": "026783dd-f731-44d5-8abd-ddf562c33b40"}},
-	})}).Findings
-	if len(got) != 1 || got[0].Path != "properties.accessPolicies" || got[0].Severity != plugins.Warning {
-		t.Errorf("findings = %+v, want one warning at properties.accessPolicies", got)
+func policies(n int) []any {
+	out := make([]any, n)
+	for i := range out {
+		out[i] = policy(M{"keys": []any{"Get"}})
 	}
+	return out
 }
 
-func TestVaultPreparePut(t *testing.T) {
-	p := vaultPlugin(t)
-	remotePolicies := []any{map[string]any{"objectId": "026783dd-f731-44d5-8abd-ddf562c33b40"}}
-	remote := map[string]any{"properties": map[string]any{"accessPolicies": remotePolicies}}
-	cases := []struct {
-		name   string
-		body   map[string]any
-		remote map[string]any
-		want   map[string]any
-	}{
-		{
-			"create without policies",
-			map[string]any{"properties": map[string]any{"enableRbacAuthorization": true}},
-			nil,
-			map[string]any{"properties": map[string]any{"enableRbacAuthorization": true, "accessPolicies": []any{}}},
-		},
-		{
-			"update without policies keeps remote",
-			map[string]any{"properties": map[string]any{}},
-			remote,
-			map[string]any{"properties": map[string]any{"accessPolicies": remotePolicies}},
-		},
-		{
-			"update of a vault without policies",
-			map[string]any{"properties": map[string]any{}},
-			map[string]any{"properties": map[string]any{}},
-			map[string]any{"properties": map[string]any{}},
-		},
-		{
-			"configured empty list removes policies",
-			map[string]any{"properties": map[string]any{"accessPolicies": []any{}}},
-			remote,
-			map[string]any{"properties": map[string]any{"accessPolicies": []any{}}},
-		},
-		{
-			"create sends createMode",
-			map[string]any{"properties": map[string]any{"createMode": "recover", "accessPolicies": []any{}}},
-			nil,
-			map[string]any{"properties": map[string]any{"createMode": "recover", "accessPolicies": []any{}}},
-		},
-		{
-			"update omits createMode, which would keep the remote policies",
-			map[string]any{"properties": map[string]any{"createMode": "recover", "accessPolicies": []any{}}},
-			remote,
-			map[string]any{"properties": map[string]any{"accessPolicies": []any{}}},
-		},
-	}
-	for _, c := range cases {
-		p.PreparePut(&plugins.Put{Body: c.body, Update: c.remote != nil, Remote: c.remote}, nil)
-		if !reflect.DeepEqual(c.body, c.want) {
-			t.Errorf("%s: body = %v, want %v", c.name, c.body, c.want)
-		}
-	}
-}
-
-// TestVaultDrift checks that a remote body Azure writes differently from the
-// configuration reads back as the configuration.
-func TestVaultDrift(t *testing.T) {
-	p := vaultPlugin(t)
-	config := map[string]any{"properties": map[string]any{
-		"sku": map[string]any{"name": "standard"},
-		"networkAcls": map[string]any{
-			"defaultAction": "deny",
-			"bypass":        "azureservices",
-			"ipRules":       []any{map[string]any{"value": "203.0.113.4"}, map[string]any{"value": "203.0.113.0/24"}},
-		},
-		"accessPolicies": []any{map[string]any{"permissions": map[string]any{"keys": []any{"Get", "List"}}}},
-	}}
-	remote := map[string]any{"properties": map[string]any{
-		"sku": map[string]any{"name": "Standard"},
-		"networkAcls": map[string]any{
-			"defaultAction": "Deny",
-			"bypass":        "AzureServices",
-			"ipRules":       []any{map[string]any{"value": "203.0.113.0/24"}, map[string]any{"value": "203.0.113.4/32"}},
-		},
-		// Permissions come back re-cased and in another order.
-		"accessPolicies": []any{map[string]any{"permissions": map[string]any{"keys": []any{"list", "get"}}}},
-	}}
-	option := utils.UpdateJsonOption{Equivalent: p.Equivalent, ListUniqueIdProperty: p.ListKeys()}
-	// ipRules come back reordered and with a /32 suffix; the list key matches
-	// them by value.
-	if got := utils.UpdateObject(config, remote, option); !reflect.DeepEqual(got, config) {
-		t.Errorf("UpdateObject = %v, want the configuration %v", got, config)
-	}
+func TestAccVaults(t *testing.T) {
+	acceptance.Run(t, vaultsSuite())
 }
