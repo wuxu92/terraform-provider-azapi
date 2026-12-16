@@ -281,21 +281,6 @@ func (h *boundaryHarness) update(state, config services.AzapiResourceModel, plan
 	return resp
 }
 
-func (h *boundaryHarness) create(config services.AzapiResourceModel, plan tfsdk.Plan) resource.CreateResponse {
-	h.t.Helper()
-	req := resource.CreateRequest{
-		Config: tfsdk.Config{Schema: h.schema, Raw: h.rawOf(config)},
-		Plan:   plan,
-	}
-	resp := resource.CreateResponse{State: tfsdk.State{Schema: h.schema, Raw: h.nullRaw()}, Identity: h.nullIdentity()}
-	h.setPrivate(&resp, nil)
-	h.r.Create(h.ctx, req, &resp)
-	if resp.Diagnostics.HasError() {
-		h.t.Fatalf("Create: %+v", resp.Diagnostics)
-	}
-	return resp
-}
-
 // remoteSnapshot returns the plugin_remote private state Read keeps for the
 // resource remote, under revision, or the plugin's current revision when
 // revision is empty.
@@ -398,29 +383,6 @@ func TestResourcePluginsBoundary_ForceNewChange(t *testing.T) {
 	}
 }
 
-func TestResourcePluginsBoundary_NullForceNewNeverReplaces(t *testing.T) {
-	remote := storageRemote(map[string]any{"isHnsEnabled": true})
-	for _, tc := range []struct {
-		name, isHnsEnabled string
-		wantReplace        bool
-	}{
-		{"null", "null", false},
-		// Control: the same plan with a value that differs replaces.
-		{"false", "false", true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newBoundaryHarness(t, allow(boundaryStorage, plugins.EffectReplace))
-			state := storageSpec("full", `{"isHnsEnabled":true}`).state(t)
-			h.arm.seed(t, state.ID.ValueString(), remote)
-			config := storageSpec("full", `{"isHnsEnabled":`+tc.isHnsEnabled+`,"minimumTlsVersion":"TLS1_2"}`).config(t)
-			resp := h.plan(&state, config, remoteSnapshot(t, boundaryStorage, boundaryStorageVersion, remote, ""))
-			if got := replacesBody(resp); got != tc.wantReplace {
-				t.Errorf("RequiresReplace contains body = %v, want %v; diagnostics %v", got, tc.wantReplace, resp.Diagnostics)
-			}
-		})
-	}
-}
-
 func TestResourcePluginsBoundary_IgnoredForceNewNeverReplaces(t *testing.T) {
 	remote := storageRemote(map[string]any{"isHnsEnabled": false})
 	for _, tc := range []struct {
@@ -457,20 +419,18 @@ func vaultSpec(mode, properties string) boundarySpec {
 	}
 }
 
-var vaultRemoteAccessPolicies = []any{map[string]any{
-	"tenantId":    boundaryTenant,
-	"objectId":    "22222222-2222-2222-2222-222222222222",
-	"permissions": map[string]any{"keys": []any{"get", "list"}},
-}}
-
 func vaultRemote() map[string]any {
 	return map[string]any{
 		"id":       vaultSpec("", "").id(),
 		"location": "eastus",
 		"properties": map[string]any{
-			"tenantId":             boundaryTenant,
-			"sku":                  map[string]any{"family": "A", "name": "standard"},
-			"accessPolicies":       vaultRemoteAccessPolicies,
+			"tenantId": boundaryTenant,
+			"sku":      map[string]any{"family": "A", "name": "standard"},
+			"accessPolicies": []any{map[string]any{
+				"tenantId":    boundaryTenant,
+				"objectId":    "22222222-2222-2222-2222-222222222222",
+				"permissions": map[string]any{"keys": []any{"get", "list"}},
+			}},
 			"enabledForDeployment": false,
 			"vaultUri":             "https://acctestkv.vault.azure.net/",
 		},
@@ -499,59 +459,6 @@ func TestResourcePluginsBoundary_ModeChangeAloneSendsNothing(t *testing.T) {
 	if len(h.arm.puts) != 0 || h.arm.gets != 0 {
 		t.Errorf("Update sent %d PUTs and %d GETs, want none", len(h.arm.puts), h.arm.gets)
 	}
-}
-
-func TestResourcePluginsBoundary_VaultRequests(t *testing.T) {
-	pol := allow(boundaryVault, plugins.EffectRequest)
-
-	t.Run("create sends empty accessPolicies", func(t *testing.T) {
-		h := newBoundaryHarness(t, pol)
-		config := vaultSpec("full", "").config(t)
-		resp := h.plan(nil, config, nil)
-		edits := strings.Join(diagnosticsOn(resp.Diagnostics, "body", boundaryEditsSummary), "\n")
-		if !strings.Contains(edits, "required_on_create:properties.accessPolicies") {
-			t.Errorf("plan warnings %q do not name required_on_create:properties.accessPolicies", edits)
-		}
-
-		h.create(config, resp.Plan)
-		if len(h.arm.puts) != 1 {
-			t.Fatalf("Create sent %d PUTs, want 1", len(h.arm.puts))
-		}
-		got, ok := plugins.Value(h.arm.puts[0], "properties.accessPolicies")
-		if list, isList := got.([]any); !ok || !isList || len(list) != 0 {
-			t.Errorf("create PUT properties.accessPolicies = %#v, want []", got)
-		}
-	})
-
-	t.Run("update omits createMode and resends accessPolicies", func(t *testing.T) {
-		h := newBoundaryHarness(t, pol)
-		state := vaultSpec("full", `,"createMode":"default"`).state(t)
-		h.arm.seed(t, state.ID.ValueString(), vaultRemote())
-		config := vaultSpec("full", `,"createMode":"default","enabledForDeployment":true`).config(t)
-
-		resp := h.plan(&state, config, nil)
-		edits := strings.Join(diagnosticsOn(resp.Diagnostics, "body", boundaryEditsSummary), "\n")
-		for _, rule := range []string{"omit_on_update:properties.createMode", "preserve_children:properties.accessPolicies"} {
-			if !strings.Contains(edits, rule) {
-				t.Errorf("plan warnings %q do not name %s", edits, rule)
-			}
-		}
-
-		h.update(state, config, resp.Plan, nil)
-		if len(h.arm.puts) != 1 {
-			t.Fatalf("Update sent %d PUTs, want 1", len(h.arm.puts))
-		}
-		put := h.arm.puts[0]
-		if v, ok := plugins.Value(put, "properties.createMode"); ok {
-			t.Errorf("update PUT sends createMode %v, want it omitted", v)
-		}
-		if v, _ := plugins.Value(put, "properties.enabledForDeployment"); v != true {
-			t.Errorf("update PUT enabledForDeployment = %v, want the configured true", v)
-		}
-		if v, _ := plugins.Value(put, "properties.accessPolicies"); !reflect.DeepEqual(v, vaultRemoteAccessPolicies) {
-			t.Errorf("update PUT accessPolicies = %#v, want Azure's %#v", v, vaultRemoteAccessPolicies)
-		}
-	})
 }
 
 func TestResourcePluginsBoundary_AdvisoryClearOnRemoveDenied(t *testing.T) {

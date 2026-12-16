@@ -32,234 +32,276 @@ type replay struct {
 }
 
 func (s Suite) replay(p *plugins.Plugin, version string, c Case, removed []string) (err error) {
-	x := &replay{s: s, p: p, c: c, version: version, removed: removed}
+	rp := &replay{s: s, p: p, c: c, version: version, removed: removed}
 	defer func() {
 		if r := recover(); r != nil {
-			x.fail("the plugin panics: %v", r)
+			rp.fail("the plugin panics: %v", r)
 		}
-		err = joinProblems(x.problems)
+		err = joinProblems(rp.problems)
 	}()
-	c.Script.spec().replay(x)
+	c.Script.spec().replay(rp)
 	return nil
 }
 
-func (x *replay) fail(format string, args ...any) {
-	x.problems = append(x.problems, fmt.Sprintf(format, args...))
+func (rp *replay) fail(format string, args ...any) {
+	rp.problems = append(rp.problems, fmt.Sprintf(format, args...))
 }
 
 // The toggles of a replay: on runs every rule the plugin declares, off
 // disables the case's rules, and unguarded also disables schema validation.
 
-func (x *replay) on() toggle { return ruleOff(x.removed...) }
+func (rp *replay) on() toggle { return ruleOff(rp.removed...) }
 
-func (x *replay) off() toggle {
-	return ruleOff(append(slices.Clone(x.c.Rules), x.removed...)...)
+func (rp *replay) off() toggle {
+	return ruleOff(append(slices.Clone(rp.c.Rules), rp.removed...)...)
 }
 
-func (x *replay) unguarded() toggle {
-	t := x.off()
-	t.noSchema = true
-	return t
+func (rp *replay) unguarded() toggle {
+	with := rp.off()
+	with.noSchema = true
+	return with
 }
 
-// change is one plan of the resource: a create of to when from is nil, or
-// an update of from, created with every rule on, to to.
-type change struct {
+// planRequest is what one plan of the resource starts from: a create of to
+// when from is nil, or an update of from, created with every rule on, to to.
+type planRequest struct {
 	from, to map[string]any
 	// noRemote plans without the remote values azapi_resource keeps, as for
 	// a resource created before the plugin kept them.
 	noRemote bool
 }
 
-// change returns the change of the case bodies from and to.
-func (x *replay) change(from, to M) change {
-	ch := change{to: x.s.doc(x.c, to)}
+// request returns the plan request of the case bodies from and to.
+func (rp *replay) planRequest(from, to M) planRequest {
+	req := planRequest{to: rp.s.doc(rp.c, to)}
 	if from != nil {
-		ch.from = x.s.doc(x.c, from)
+		req.from = rp.s.doc(rp.c, from)
 	}
-	return ch
+	return req
 }
 
 // clean fails the replay when e has errors.
-func (x *replay) clean(label string, e evaluation) {
+func (rp *replay) clean(label string, e evaluation) {
 	if errs := e.errors(); len(errs) != 0 {
-		x.fail("%s plans with errors: %s", label, listFindings(errs))
+		rp.fail("%s plans with errors: %s", label, listFindings(errs))
 	}
+}
+
+// info returns the rule id of the replayed plugin; a mutant may lack it.
+func (rp *replay) info(id string) (plugins.RuleInfo, bool) {
+	info, ok := ruleInfos(rp.p)[id]
+	return info, ok
 }
 
 // plan evaluates the case's change with the rules on and off, and checks
 // what every change script needs: from creates cleanly and to changes it.
-func (x *replay) plan() (ch change, got, off evaluation) {
-	sc := x.c.Script
-	ch = x.change(sc.from, sc.to)
-	if sc.change() && x.c.Offline == OnlineCase {
-		x.clean("creating from", x.evaluate(x.on(), change{to: ch.from}))
+func (rp *replay) plan() (req planRequest, got, off evaluation) {
+	script := rp.c.Script
+	req = rp.planRequest(script.from, script.to)
+	if script.change() && rp.c.Offline == OnlineCase {
+		rp.clean("creating from", rp.evaluate(rp.on(), planRequest{to: req.from}))
 	}
-	got = x.evaluate(x.on(), ch)
-	off = x.evaluate(x.off(), ch)
-	if sc.change() && !got.changed {
-		x.fail("to does not change the body")
+	got = rp.evaluate(rp.on(), req)
+	off = rp.evaluate(rp.off(), req)
+	if script.change() && !got.changed {
+		rp.fail("to does not change the body")
 	}
-	return ch, got, off
+	return req, got, off
 }
 
-func (x *replay) diagnostic() {
-	sc := x.c.Script
-	ch, got, off := x.plan()
-	want := sc.spec().severity
+func (rp *replay) diagnostic() {
+	script := rp.c.Script
+	req, got, off := rp.plan()
+	want := script.spec().severity
 	matched := false
-	for _, id := range x.c.Rules {
+	for _, id := range rp.c.Rules {
 		fired := false
 		for _, f := range got.findings {
 			if f.Rule == id && f.Severity == want {
 				fired = true
-				matched = matched || strings.Contains(detailLine(f), sc.expect)
+				matched = matched || strings.Contains(detailLine(f), script.expect)
 			}
 		}
 		if !fired {
-			x.fail("rule %s reports no %s; findings: %s", id, severityName(want), listFindings(got.findings))
+			rp.fail("rule %s reports no %s; findings: %s", id, severityName(want), listFindings(got.findings))
 		}
 	}
 	if !matched {
-		x.fail("no finding of the rules contains %q; findings: %s", sc.expect, listFindings(got.findings))
+		rp.fail("no finding of the rules contains %q; findings: %s", script.expect, listFindings(got.findings))
 	}
 	if want == plugins.Warning {
-		x.clean("planning with every rule on", got)
+		rp.clean("planning with every rule on", got)
 	}
-	x.clean("planning with "+x.off().String(), off)
+	rp.clean("planning with "+rp.off().String(), off)
 	if len(off.replace) != 0 {
-		x.fail("with %s the change replaces: %s", x.off(), listFindings(off.replace))
+		rp.fail("with %s the change replaces: %s", rp.off(), listFindings(off.replace))
 	}
-	if sc.evidence.kind != evidenceNone {
-		x.clean("sending with "+x.unguarded().String(), x.evaluate(x.unguarded(), ch))
+	if script.evidence.kind != evidenceNone {
+		rp.clean("sending with "+rp.unguarded().String(), rp.evaluate(rp.unguarded(), req))
 	}
-	x.edges(ch, got)
+	rp.edges(req, got)
 }
 
-func (x *replay) replaces() {
-	sc := x.c.Script
-	ch, got, off := x.plan()
-	for _, id := range x.c.Rules {
+func (rp *replay) replaces() {
+	script := rp.c.Script
+	req, got, off := rp.plan()
+	for _, id := range rp.c.Rules {
 		if !hasRule(got.replace, id) {
-			x.fail("rule %s does not replace; replacements: %s", id, listFindings(got.replace))
+			rp.fail("rule %s does not replace; replacements: %s", id, listFindings(got.replace))
 		}
 	}
-	if sc.expect != "" && !slices.ContainsFunc(got.replace, func(f plugins.Finding) bool {
-		return slices.Contains(x.c.Rules, f.Rule) && strings.Contains(detailLine(f), sc.expect)
+	if script.expect != "" && !slices.ContainsFunc(got.replace, func(f plugins.Finding) bool {
+		return slices.Contains(rp.c.Rules, f.Rule) && strings.Contains(detailLine(f), script.expect)
 	}) {
-		x.fail("no replacement of the rules contains %q; replacements: %s", sc.expect, listFindings(got.replace))
+		rp.fail("no replacement of the rules contains %q; replacements: %s", script.expect, listFindings(got.replace))
 	}
-	x.clean("planning with every rule on", got)
-	x.clean("planning with "+x.off().String(), off)
+	rp.clean("planning with every rule on", got)
+	rp.clean("planning with "+rp.off().String(), off)
 	if len(off.replace) != 0 {
-		x.fail("with %s the change still replaces: %s", x.off(), listFindings(off.replace))
+		rp.fail("with %s the change still replaces: %s", rp.off(), listFindings(off.replace))
 	}
-	x.clean("sending with "+x.unguarded().String(), x.evaluate(x.unguarded(), ch))
-	x.edges(ch, got)
+	rp.clean("sending with "+rp.unguarded().String(), rp.evaluate(rp.unguarded(), req))
+	rp.edges(req, got)
 }
 
-func (x *replay) keeps() {
-	ch, got, _ := x.plan()
-	x.clean("planning with every rule on", got)
+func (rp *replay) keeps() {
+	req, got, _ := rp.plan()
+	rp.clean("planning with every rule on", got)
 	if len(got.replace) != 0 {
-		x.fail("the change replaces: %s", listFindings(got.replace))
+		rp.fail("the change replaces: %s", listFindings(got.replace))
 	}
-	x.edges(ch, got)
+	rp.edges(req, got)
 }
 
-func (x *replay) request() {
-	sc := x.c.Script
-	ch, got, off := x.plan()
-	x.clean("planning with every rule on", got)
+func (rp *replay) request() {
+	script := rp.c.Script
+	req, got, off := rp.plan()
+	rp.clean("planning with every rule on", got)
 	if len(got.replace) != 0 {
-		x.fail("the change replaces: %s", listFindings(got.replace))
+		rp.fail("the change replaces: %s", listFindings(got.replace))
 	}
-	for _, id := range x.c.Rules {
+	for _, id := range rp.c.Rules {
 		if !hasRule(got.edits, id) {
-			x.fail("rule %s plans no request edit; edits: %s", id, listFindings(got.edits))
+			rp.fail("rule %s plans no request edit; edits: %s", id, listFindings(got.edits))
 		}
 		if !hasRule(got.put, id) {
-			x.fail("rule %s makes no request edit; edits: %s", id, listFindings(got.put))
+			rp.fail("rule %s makes no request edit; edits: %s", id, listFindings(got.put))
 		}
 	}
-	x.clean("planning with "+x.off().String(), off)
-	if sc.change() {
-		if err := x.siblingChange(); err != nil {
-			x.fail("%v", err)
+	rp.clean("planning with "+rp.off().String(), off)
+	if script.change() {
+		if err := rp.siblingChange(); err != nil {
+			rp.fail("%v", err)
 		}
 	}
-	x.edges(ch, got)
+	rp.edges(req, got)
 }
 
-func (x *replay) drift() {
-	sc := x.c.Script
-	x.clean("creating", x.evaluate(x.on(), x.change(nil, sc.to)))
-	if d, err := x.drifts(x.on(), sc.from, sc.to, sc.checks); err != nil {
-		x.fail("%v", err)
-	} else if d {
-		x.fail("the remote body drifts with every rule on")
+func (rp *replay) drift() {
+	script := rp.c.Script
+	rp.clean("creating", rp.evaluate(rp.on(), rp.planRequest(nil, script.to)))
+	if drifted, err := rp.drifts(rp.on(), script.from, script.to, script.checks); err != nil {
+		rp.fail("%v", err)
+	} else if drifted {
+		rp.fail("the remote body drifts with every rule on")
 	}
-	for _, id := range x.c.Rules {
-		if d, _ := x.drifts(ruleOff(append([]string{id}, x.removed...)...), sc.from, sc.to, sc.checks); !d {
-			x.fail("the remote body does not drift with rule %s off", id)
+	written := script.from
+	if written == nil {
+		written = script.to
+	}
+	if drifted, err := rp.drifts(rp.on(), written, script.changed, script.checks); err == nil && !drifted {
+		rp.fail("the genuine change shows no difference with every rule on: the rules hide it")
+	}
+	for _, id := range rp.c.Rules {
+		if drifted, _ := rp.drifts(ruleOff(append([]string{id}, rp.removed...)...), script.from, script.to, script.checks); !drifted {
+			rp.fail("the remote body does not drift with rule %s off", id)
 		}
 	}
 }
 
-// edges plans the generated edge variants of the change ch, whose plan with
-// every rule on is got:
+// edges plans the generated edge variants of req, whose plan with every rule
+// on is got:
 //
-//   - each rule's value unknown until apply: the rule reports no error, as
-//     it cannot tell yet;
-//   - each rule's value removed from to: the rule reports no error, as
-//     removing a property is how a configuration stops managing it;
+//   - each rule's value unknown until apply: the rule reports nothing, as it
+//     cannot tell yet (it may plan a replacement: the value may change);
+//   - each rule's value removed from to, or null: the rule reports nothing
+//     and plans no replacement, as removing a property is how a
+//     configuration stops managing it; only a transition may warn, e.g. that
+//     Azure keeps the value;
 //   - an update without the remote values azapi_resource keeps, as for a
-//     resource created before the plugin: no error the update with them
-//     does not report;
-//   - the change planned again once applied, from to to to: no transition
-//     reports and nothing replaces.
-func (x *replay) edges(ch change, got evaluation) {
-	infos := ruleInfos(x.p)
-	for _, id := range x.c.Rules {
-		at := infos[id].Path
-		if strings.Contains(at, "[") {
+//     resource created before the plugin: no finding, replacement or request
+//     edit the update with them does not have. A null prior without them
+//     never replaces, so the request edits are compared only when the update
+//     with them is in place;
+//   - the change planned again once applied, from to to to: no finding of
+//     the case's rules that creating to does not report either, and nothing
+//     replaces. azapi_resource plans no request edit for a body that does not
+//     change, and neither does evaluate.
+func (rp *replay) edges(req planRequest, got evaluation) {
+	for _, id := range rp.c.Rules {
+		info, ok := rp.info(id)
+		if !ok || strings.Contains(info.Path, "[") {
 			continue
 		}
-		if v, _ := plugins.Value(ch.to, at); v == nil || plugins.IsUnknown(v) {
+		at := info.Path
+		if v, _ := plugins.Value(req.to, at); v == nil || plugins.IsUnknown(v) {
 			continue
 		}
-		unknown := deepCopy(ch.to).(map[string]any)
+		unknown := deepCopy(req.to).(map[string]any)
 		plugins.Set(unknown, at, plugins.Unknown)
-		if errs := ruleErrors(x.evaluate(x.on(), change{from: ch.from, to: unknown}), id); len(errs) != 0 {
-			x.fail("with %s unknown until apply, rule %s reports %s", at, id, listFindings(errs))
+		if fs := ruleFindings(rp.evaluate(rp.on(), planRequest{from: req.from, to: unknown}).findings, id); len(fs) != 0 {
+			rp.fail("with %s unknown until apply, rule %s reports %s", at, id, listFindings(fs))
 		}
-		removed := deepCopy(ch.to).(map[string]any)
-		plugins.Delete(removed, at)
-		if errs := ruleErrors(x.evaluate(x.on(), change{from: ch.from, to: removed}), id); len(errs) != 0 {
-			x.fail("with %s removed from to, rule %s reports %s", at, id, listFindings(errs))
+		for _, how := range []string{"removed from", "null in"} {
+			removed := deepCopy(req.to).(map[string]any)
+			if how == "null in" {
+				plugins.Set(removed, at, nil)
+			} else {
+				plugins.Delete(removed, at)
+			}
+			e := rp.evaluate(rp.on(), planRequest{from: req.from, to: removed})
+			fs := ruleFindings(e.findings, id)
+			if strings.HasPrefix(id, prefixTransition) {
+				fs = ruleFindings(e.errors(), id)
+			}
+			if fs = append(fs, ruleFindings(e.planReplace, id)...); len(fs) != 0 {
+				rp.fail("with %s %s to, rule %s reports %s", at, how, id, listFindings(fs))
+			}
 		}
 	}
-	if ch.from == nil {
+	if req.from == nil {
 		return
 	}
-	bare := x.evaluate(x.on(), change{from: ch.from, to: ch.to, noRemote: true})
-	if extra := newFindings(bare.errors(), got.errors()); len(extra) != 0 {
-		x.fail("without the remote values azapi_resource keeps, the update reports %s", listFindings(extra))
+	bare := rp.evaluate(rp.on(), planRequest{from: req.from, to: req.to, noRemote: true})
+	extras := map[string][]plugins.Finding{
+		"reports":  newFindings(bare.findings, got.findings),
+		"replaces": newFindings(bare.planReplace, got.planReplace),
 	}
-	same := x.evaluate(x.on(), change{from: ch.to, to: ch.to})
-	for _, f := range same.findings {
-		if strings.HasPrefix(f.Rule, "transition:") {
-			x.fail("planning to again once applied reports %s", listFindings([]plugins.Finding{f}))
+	if len(got.replace) == 0 {
+		extras["edits the request"] = newFindings(bare.edits, got.edits)
+	}
+	for _, label := range []string{"reports", "replaces", "edits the request"} {
+		if extra := extras[label]; len(extra) != 0 {
+			rp.fail("without the remote values azapi_resource keeps, the update %s %s", label, listFindings(extra))
 		}
 	}
+	same := rp.evaluate(rp.on(), planRequest{from: req.to, to: req.to})
+	created := rp.evaluate(rp.on(), planRequest{to: req.to})
+	var extra []plugins.Finding
+	for _, id := range rp.c.Rules {
+		extra = append(extra, newFindings(ruleFindings(same.findings, id), created.findings)...)
+	}
+	if len(extra) != 0 {
+		rp.fail("planning to again once applied reports %s", listFindings(extra))
+	}
 	if len(same.planReplace) != 0 {
-		x.fail("planning to again once applied replaces: %s", listFindings(same.planReplace))
+		rp.fail("planning to again once applied replaces: %s", listFindings(same.planReplace))
 	}
 }
 
-// ruleErrors returns the errors of rule id in e.
-func ruleErrors(e evaluation, id string) []plugins.Finding {
-	return slices.DeleteFunc(e.errors(), func(f plugins.Finding) bool { return f.Rule != id })
+// ruleFindings returns the findings of rule id in fs.
+func ruleFindings(fs []plugins.Finding, id string) []plugins.Finding {
+	return slices.DeleteFunc(slices.Clone(fs), func(f plugins.Finding) bool { return f.Rule != id })
 }
 
 // newFindings returns the findings of got that base does not have.
@@ -277,14 +319,15 @@ func newFindings(got, base []plugins.Finding) []plugins.Finding {
 
 // siblingChange reports an update that changes only the rules' properties:
 // the live case could not tell the update applied.
-func (x *replay) siblingChange() error {
-	infos := ruleInfos(x.p)
-	a, b := x.s.doc(x.c, x.c.Script.from), x.s.doc(x.c, x.c.Script.to)
-	for _, id := range x.c.Rules {
-		plugins.Delete(a, infos[id].Path)
-		plugins.Delete(b, infos[id].Path)
+func (rp *replay) siblingChange() error {
+	from, to := rp.s.doc(rp.c, rp.c.Script.from), rp.s.doc(rp.c, rp.c.Script.to)
+	for _, id := range rp.c.Rules {
+		if info, ok := rp.info(id); ok {
+			plugins.Delete(from, info.Path)
+			plugins.Delete(to, info.Path)
+		}
 	}
-	if reflect.DeepEqual(normalize(a), normalize(b)) {
+	if reflect.DeepEqual(normalize(from), normalize(to)) {
 		return fmt.Errorf("to changes nothing besides the rules' properties; change a sibling property so the update shows")
 	}
 	return nil
@@ -296,8 +339,8 @@ type evaluation struct {
 	// enforced reports whether Error findings fail the plan.
 	enforced bool
 	// invalid reports whether validation fails the configuration, so
-	// Terraform stops before the plan: findings past validation are not
-	// shown, e.g. the warning Denied returns.
+	// Terraform stops before the plan: findings has the validation findings
+	// only, e.g. not the warning Denied returns.
 	invalid bool
 	// planReplace are the replacements PlanDiff returns, and replace those
 	// azapi_resource plans: only for an update that changes the body.
@@ -320,24 +363,25 @@ func (e evaluation) errors() []plugins.Finding {
 	return out
 }
 
-// evaluate plans ch with t.
-func (x *replay) evaluate(t toggle, ch change) evaluation {
-	return evaluate(x.p, x.version, t, ch, x.c.Offline == OnlineCase, x.on())
+// evaluate plans req with the toggle with.
+func (rp *replay) evaluate(with toggle, req planRequest) evaluation {
+	return evaluate(rp.p, rp.version, with, req, rp.c.Offline == OnlineCase, rp.on())
 }
 
-// evaluate plans ch with t against p, the compiled plugin for version. on
-// is the toggle that created from. schema adds the embedded schema
-// validation azapi_resource runs before the plugin; offline cases model
-// remote states no live configuration produces, which the schema need not
-// accept.
-func evaluate(p *plugins.Plugin, version string, t toggle, ch change, schema bool, on toggle) evaluation {
-	a := plugins.Activate(p, version, t.policy(p.Type), t.resourceMode())
+// evaluate plans req with the toggle with against p, the compiled plugin for
+// version, in the order azapi_resource does: validation, which stops the
+// plan on an error, then the plan and the request. creator is the toggle
+// that created from. schema adds the embedded schema validation
+// azapi_resource runs before the plugin; offline cases model remote states no
+// live configuration produces, which the schema need not accept.
+func evaluate(p *plugins.Plugin, version string, with toggle, req planRequest, schema bool, creator toggle) evaluation {
+	a := plugins.Activate(p, version, with.policy(p.Type), with.resourceMode())
 	if a == nil {
 		return evaluation{}
 	}
 	e := evaluation{enforced: a.Enforced()}
-	planned := ch.to
-	if !t.noSchema {
+	planned := req.to
+	if !with.noSchema {
 		def, _ := azure.GetResourceDefinition(p.Type, version)
 		if schema {
 			e.findings = append(e.findings, schemaFindings(def, planned)...)
@@ -347,29 +391,32 @@ func evaluate(p *plugins.Plugin, version string, t toggle, ch change, schema boo
 		e.invalid = len(e.findings) != len(validated) || (e.enforced && slices.ContainsFunc(validated, func(f plugins.Finding) bool {
 			return f.Severity == plugins.Error
 		}))
+		if e.invalid {
+			return e
+		}
 	}
 	e.findings = append(e.findings, a.Unsupported()...)
 	e.findings = append(e.findings, a.Denied()...)
-	if ch.from != nil {
-		planned = withoutIgnoredPaths(planned, ch.from, t.ignore)
+	if req.from != nil {
+		planned = withoutIgnoredPaths(planned, req.from, with.ignore)
 	}
-	d := plugins.Diff{Planned: planned, Date: time.Now().UTC().Format(time.DateOnly)}
+	diff := plugins.Diff{Planned: planned, Date: time.Now().UTC().Format(time.DateOnly)}
 	var owned []string
-	update := ch.from != nil
+	update := req.from != nil
 	if update {
-		d.Prior = ch.from
-		if !ch.noRemote {
-			d.Remote = p.RemoteDocument(deepCopy(ch.from))
+		diff.Prior = req.from
+		if !req.noRemote {
+			diff.Remote = p.RemoteDocument(deepCopy(req.from))
 		}
-		if creator := plugins.Activate(p, version, on.policy(p.Type), plugins.ModeFull); creator != nil {
-			owned = creator.OwnedPaths(ch.from)
+		if created := plugins.Activate(p, version, creator.policy(p.Type), plugins.ModeFull); created != nil {
+			owned = created.OwnedPaths(req.from)
 		}
 	}
-	result := a.PlanDiff(d)
+	result := a.PlanDiff(diff)
 	e.findings = append(e.findings, result.Findings...)
 	e.planReplace = result.Replace
 	if update {
-		e.changed = !reflect.DeepEqual(normalize(ch.from), normalize(planned))
+		e.changed = !reflect.DeepEqual(normalize(req.from), normalize(planned))
 		if !e.changed {
 			return e
 		}
@@ -381,7 +428,7 @@ func evaluate(p *plugins.Plugin, version string, t toggle, ch change, schema boo
 	e.edits = a.PlannedEdits(deepCopy(planned).(map[string]any), update, owned)
 	put := &plugins.Put{Body: deepCopy(planned).(map[string]any), Update: update, Owned: owned}
 	if update && a.PutNeedsRemote(put.Body, owned) {
-		put.Remote = deepCopy(ch.from).(map[string]any)
+		put.Remote = deepCopy(req.from).(map[string]any)
 	}
 	e.put = a.PreparePut(put)
 	return e
@@ -428,12 +475,13 @@ func schemaFindings(def *aztypes.ResourceType, doc map[string]any) []plugins.Fin
 }
 
 // drifts reports whether the body Azure returns, remote applied to body, or
-// to from for a NoDiff script, shows a difference from body with t.
-func (x *replay) drifts(t toggle, from, body M, remote []RemoteCheck) (bool, error) {
-	config := x.s.requestBody(body)
+// to written when it is set, shows a difference from body with the toggle
+// with.
+func (rp *replay) drifts(with toggle, written, body M, remote []RemoteCheck) (bool, error) {
+	config := rp.s.requestBody(body)
 	returned := deepCopy(config).(map[string]any)
-	if from != nil {
-		returned = x.s.requestBody(from)
+	if written != nil {
+		returned = rp.s.requestBody(written)
 	}
 	for _, rc := range remote {
 		if err := rc.apply(returned); err != nil {
@@ -441,7 +489,7 @@ func (x *replay) drifts(t toggle, from, body M, remote []RemoteCheck) (bool, err
 		}
 	}
 	option := utils.UpdateJsonOption{IgnoreMissingProperty: true}
-	if a := plugins.Activate(x.p, x.version, t.policy(x.p.Type), t.resourceMode()); a != nil && a.Runs(plugins.EffectDrift) {
+	if a := plugins.Activate(rp.p, rp.version, with.policy(rp.p.Type), with.resourceMode()); a != nil && a.Runs(plugins.EffectDrift) {
 		if a.HasEquivalent() {
 			option.Equivalent = a.Equivalent
 		}

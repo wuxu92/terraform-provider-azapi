@@ -12,58 +12,68 @@ import (
 
 	"github.com/Azure/terraform-provider-azapi/internal/plugins"
 	"github.com/Azure/terraform-provider-azapi/internal/plugins/catalog"
-	"github.com/Azure/terraform-provider-azapi/internal/plugins/services/authorization"
-	"github.com/Azure/terraform-provider-azapi/internal/plugins/services/keyvault"
-	"github.com/Azure/terraform-provider-azapi/internal/plugins/services/network"
-	"github.com/Azure/terraform-provider-azapi/internal/plugins/services/storage"
 )
 
-// services maps each directory under internal/plugins/services to its
-// Plugins().
-var services = map[string][]plugins.Plugin{
-	"authorization": authorization.Plugins(),
-	"keyvault":      keyvault.Plugins(),
-	"network":       network.Plugins(),
-	"storage":       storage.Plugins(),
-}
-
 // TestEnforcedPluginsHaveAcceptanceSuites is the registration gate for
-// acceptance coverage: every service is in the catalog, and a service with an
-// enforced plugin has a TestPluginCoverage that passes all of its Plugins() to
-// acceptance.RequireCoverage, which in turn requires a suite for each one.
+// acceptance coverage: every directory under services is a catalog.Services
+// entry, the catalog registers exactly the plugins the services declare, and
+// a service with an enforced plugin has a TestPluginCoverage that passes all
+// of its Plugins() to acceptance.RequireCoverage, which in turn requires a
+// suite for each one.
 func TestEnforcedPluginsHaveAcceptanceSuites(t *testing.T) {
 	entries, err := os.ReadDir("../services")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var dirs []string
+	var dirs, names []string
 	for _, e := range entries {
 		if e.IsDir() {
 			dirs = append(dirs, e.Name())
 		}
 	}
+	for _, s := range catalog.Services {
+		names = append(names, s.Name)
+		if !slices.Contains(dirs, s.Name) {
+			t.Errorf("catalog.Services names %s, which is not a directory under services/", s.Name)
+		}
+	}
 	for _, dir := range dirs {
-		if _, ok := services[dir]; !ok {
-			t.Errorf("services/%s is not in this test's services map", dir)
+		if !slices.Contains(names, dir) {
+			t.Errorf("services/%s is not in catalog.Services", dir)
 		}
-	}
-	total := 0
-	for name, declared := range services {
-		if !slices.Contains(dirs, name) {
-			t.Errorf("services map names %s, which is not a directory under services/", name)
-		}
-		total += len(declared)
-	}
-	if got := len(catalog.Registry.Plugins()); got < total {
-		t.Errorf("the catalog registers %d plugins, fewer than the services declare (%d): a service is missing from catalog.go", got, total)
 	}
 
-	for name, declared := range services {
-		if !slices.ContainsFunc(declared, func(p plugins.Plugin) bool { return p.Enforce }) {
-			continue
+	// A declaration compiles to one plugin per range its Versioned sets mark
+	// out, so the plugins are compared by type and range, not counted.
+	var declared []string
+	for _, s := range catalog.Services {
+		r, err := plugins.NewRegistry(s.Plugins...)
+		if err != nil {
+			t.Fatalf("services/%s: %v", s.Name, err)
 		}
-		checkCoverageTest(t, name)
+		declared = append(declared, keys(r.Plugins())...)
 	}
+	registered := keys(catalog.Registry.Plugins())
+	slices.Sort(declared)
+	slices.Sort(registered)
+	if !slices.Equal(declared, registered) {
+		t.Errorf("the catalog registers %v, but the services declare %v", registered, declared)
+	}
+
+	for _, s := range catalog.Services {
+		if slices.ContainsFunc(s.Plugins, func(p plugins.Plugin) bool { return p.Enforce }) {
+			checkCoverageTest(t, s.Name)
+		}
+	}
+}
+
+// keys names each compiled plugin by its type and range.
+func keys(ps []*plugins.Plugin) []string {
+	var out []string
+	for _, p := range ps {
+		out = append(out, strings.ToLower(p.Type)+" "+p.Versions.String())
+	}
+	return out
 }
 
 // checkCoverageTest requires the tests of service name to be an external test

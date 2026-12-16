@@ -220,6 +220,7 @@ func vaultsSuite() acceptance.Suite {
 				// "Standard" stays "Standard".
 				Name: "skuNameCasing", Rules: []string{"equivalent:properties.sku.name"},
 				Script: acceptance.NoDiff(vault(M{"sku": M{"family": "A", "name": "Standard"}}), vault(nil),
+					vault(M{"sku": M{"family": "A", "name": "premium"}}),
 					acceptance.Remote("properties.sku.name", "Standard")),
 			},
 			{
@@ -235,6 +236,11 @@ func vaultsSuite() acceptance.Suite {
 						"bypass":        "azureservices",
 						"ipRules":       []any{M{"value": "203.0.113.4"}, M{"value": "198.51.100.0/24"}},
 					}}),
+					vault(M{"networkAcls": M{
+						"defaultAction": "allow",
+						"bypass":        "none",
+						"ipRules":       []any{M{"value": "203.0.113.5"}, M{"value": "198.51.100.0/24"}},
+					}}),
 					acceptance.Remote("properties.networkAcls.defaultAction", "Deny"),
 					acceptance.Remote("properties.networkAcls.bypass", "AzureServices"),
 					acceptance.Remote("properties.networkAcls.ipRules", []any{M{"value": "203.0.113.4/32"}, M{"value": "198.51.100.0/24"}}),
@@ -247,6 +253,7 @@ func vaultsSuite() acceptance.Suite {
 				Script: acceptance.NoDiff(
 					vault(M{"networkAcls": acls(M{"ipRules": []any{M{"value": "203.0.113.4/32"}, M{"value": "198.51.100.0/24"}}})}),
 					vault(M{"networkAcls": acls(M{"ipRules": []any{M{"value": "198.51.100.0/24"}, M{"value": "203.0.113.4/32"}}})}),
+					vault(M{"networkAcls": acls(M{"ipRules": []any{M{"value": "198.51.100.0/24"}, M{"value": "203.0.113.5/32"}}})}),
 					acceptance.Remote("properties.networkAcls.ipRules", []any{M{"value": "203.0.113.4/32"}, M{"value": "198.51.100.0/24"}}),
 				),
 			},
@@ -256,6 +263,7 @@ func vaultsSuite() acceptance.Suite {
 				Rules:    []string{"equivalent:properties.networkAcls.virtualNetworkRules[].id"},
 				Script: acceptance.NoDrift(
 					vault(M{"networkAcls": acls(M{"virtualNetworkRules": []any{subnetRule("upper", 0)}})}),
+					vault(M{"networkAcls": acls(M{"virtualNetworkRules": []any{subnetRule("upper", 1)}})}),
 					acceptance.Remote("properties.networkAcls.virtualNetworkRules", []any{subnetRule("lower", 0)}),
 				),
 			},
@@ -266,6 +274,7 @@ func vaultsSuite() acceptance.Suite {
 				Script: acceptance.NoDiff(
 					vault(M{"networkAcls": acls(M{"virtualNetworkRules": []any{subnetRule("lower", 0), subnetRule("lower", 1)}})}),
 					vault(M{"networkAcls": acls(M{"virtualNetworkRules": []any{subnetRule("lower", 1), subnetRule("lower", 0)}})}),
+					vault(M{"networkAcls": acls(M{"virtualNetworkRules": []any{subnetRule("lower", 1)}})}),
 					acceptance.Remote("properties.networkAcls.virtualNetworkRules", []any{subnetRule("lower", 0), subnetRule("lower", 1)}),
 				),
 			},
@@ -291,6 +300,12 @@ func vaultsSuite() acceptance.Suite {
 						"certificates": []any{"list", "get"},
 						"storage":      []any{"list", "get"},
 					})}}),
+					vault(M{"accessPolicies": []any{policy(M{
+						"keys":         []any{"get"},
+						"secrets":      []any{"get"},
+						"certificates": []any{"get"},
+						"storage":      []any{"get"},
+					})}}),
 					acceptance.Remote("properties.accessPolicies[0].permissions.keys", []any{"Get", "List"}),
 					acceptance.Remote("properties.accessPolicies[0].permissions.storage", []any{"Get", "List"}),
 				),
@@ -300,7 +315,9 @@ func vaultsSuite() acceptance.Suite {
 }
 
 // subnetRule is a virtual network rule for subnet i of the template, its ID
-// passed through the Terraform function fn ("upper" or "lower").
+// passed through the Terraform function fn ("upper" or "lower"). The ID is
+// built from values known at plan time, as the vnet's id is known only after
+// apply.
 func subnetRule(fn string, i int) M {
 	id := fmt.Sprintf("/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/acctestRG-plugin-1234567890/providers/Microsoft.Network/virtualNetworks/acctestvnet-offln/subnets/subnet%d", i)
 	if fn == "upper" {
@@ -309,7 +326,8 @@ func subnetRule(fn string, i int) M {
 		id = strings.ToLower(id)
 	}
 	return M{
-		"id":                               acceptance.Expr(fmt.Sprintf(`%s("${azapi_resource.vnet.id}/subnets/subnet%d")`, fn, i), id),
+		"id": acceptance.Expr(fmt.Sprintf(`%s("/subscriptions/${data.azapi_client_config.current.subscription_id}/resourceGroups/${azapi_resource.resourceGroup.name}`+
+			`/providers/Microsoft.Network/virtualNetworks/${azapi_resource.vnet.name}/subnets/subnet%d")`, fn, i), id),
 		"ignoreMissingVnetServiceEndpoint": false,
 	}
 }

@@ -168,15 +168,17 @@ func storageAccountsSuite() acceptance.Suite {
 		warns("resourceAccessRuleTenantNotUUID", "validate:properties.networkAcls.resourceAccessRules[].tenantId",
 			account(M{"networkAcls": acls(M{"resourceAccessRules": []any{M{"tenantId": "contoso", "resourceId": acceptance.Expr(
 				`"/subscriptions/${data.azapi_client_config.current.subscription_id}/resourceGroups/${azapi_resource.resourceGroup.name}/providers/Microsoft.Synapse/workspaces/ws"`,
-				"/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Synapse/workspaces/ws")}}})}),
+				"/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/acctestRG-plugin-1234567890/providers/Microsoft.Synapse/workspaces/ws")}}})}),
 			"UUID", acceptance.AzureAccepts(acceptance.Remote("properties.networkAcls.resourceAccessRules[0].tenantId", "contoso"))),
 		{
-			Name: "encryptionIdentityNotUserAssigned",
-			Rules: []string{
-				"validate:properties.encryption.identity.userAssignedIdentity",
-				"requirement:properties.encryption.identity.userAssignedIdentity",
+			// The account has a user-assigned identity, so the requirement on
+			// identity.type holds and Azure sees only the wrong resource ID.
+			Name: "encryptionIdentityNotUserAssigned", Rules: []string{"validate:properties.encryption.identity.userAssignedIdentity"},
+			Template: identityTemplate,
+			Script: acceptance.FlagsOnCreate(M{
+				"identity":   M{"type": "UserAssigned", "userAssignedIdentities": acceptance.Expr("{ ("+identity.Expr+") = {} }", M{identityID: M{}})},
+				"properties": M{"encryption": encryption(nil, M{"identity": M{"userAssignedIdentity": subnetID}})},
 			},
-			Script: acceptance.FlagsOnCreate(account(M{"encryption": encryption(nil, M{"identity": M{"userAssignedIdentity": subnetID}})}),
 				"Microsoft.ManagedIdentity/userAssignedIdentities",
 				acceptance.AzureRejects(`Values for request parameters are invalid: encryption\.identity\.userAssignedIdentity`)),
 		},
@@ -436,6 +438,13 @@ func storageAccountsSuite() acceptance.Suite {
 			Name: "skuReplicationInPlace", Rules: []string{"sku_change"},
 			Script: acceptance.KeepsInPlace(account(M{}), accountOf("StorageV2", "Standard_GRS", M{})),
 		},
+		{
+			// The SKU may change tier, so an unknown one plans a replacement.
+			Name: "skuUnknownUntilApply", Rules: []string{"sku_change"},
+			Offline: acceptance.OfflineUnknownUntilApply,
+			Script: acceptance.ReplacesOnChange(account(M{}), M{"sku": M{"name": plugins.Unknown}, "properties": M{}},
+				acceptance.AzureRejects(accountInvalid)).Saying("may change tier or replication"),
+		},
 
 		// Requests.
 		{
@@ -451,7 +460,6 @@ func storageAccountsSuite() acceptance.Suite {
 				acceptance.Remote("properties.accessTier", "Cool"),
 			),
 		},
-
 		{
 			// An account created with the property keeps it when an update
 			// omits it; Azure accepts it unchanged too, so the omission only
@@ -470,12 +478,13 @@ func storageAccountsSuite() acceptance.Suite {
 		{
 			Name: "bypassWrittenDifferently", Rules: []string{"equivalent:properties.networkAcls.bypass"},
 			Script: acceptance.NoDrift(account(M{"networkAcls": M{"defaultAction": "Allow", "bypass": "metrics,AzureServices"}}),
+				account(M{"networkAcls": M{"defaultAction": "Allow", "bypass": "Logging, AzureServices"}}),
 				acceptance.Remote("properties.networkAcls.bypass", "Metrics, AzureServices")),
 		},
 		{
 			Name: "extendedLocationWrittenDifferently", Rules: []string{"equivalent:extendedLocation.name"},
 			Offline: acceptance.OfflineRegistration,
-			Script: acceptance.NoDrift(edge("Los Angeles"),
+			Script: acceptance.NoDrift(edge("Los Angeles"), edge("Dallas"),
 				acceptance.Remote("extendedLocation.name", "losangeles")),
 		},
 	}

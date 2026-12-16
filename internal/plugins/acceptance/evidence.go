@@ -44,7 +44,13 @@ func AzureIgnores(checks ...RemoteCheck) Evidence {
 
 // AzureAccepts expects the apply to succeed with an empty next plan, and
 // checks to hold for the resource as Azure returns it: Azure takes the
-// request, but not with the effect the configuration suggests.
+// request, e.g. a value a warning advises against. It is not evidence for an
+// error: an error stands in the way of a request Azure fails or ignores, so
+// RequireCoverage rejects AzureAccepts on FlagsOnCreate and RejectsChange
+// cases. On a ReplacesOnChange or request case it shows what Azure does with
+// a request the rules leave alone, e.g. an update that omits an unchanged
+// read-only value; each rule of such a case needs another case whose
+// evidence is AzureRejects or AzureIgnores, the request the rule exists for.
 func AzureAccepts(checks ...RemoteCheck) Evidence {
 	return Evidence{kind: evidenceAccepts, checks: checks}
 }

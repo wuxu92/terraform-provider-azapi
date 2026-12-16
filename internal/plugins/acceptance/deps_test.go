@@ -12,6 +12,11 @@ import (
 // The provider binary as a whole already does, through internal/services, so
 // the check is on the catalog.
 func TestNotInProvider(t *testing.T) {
+	// go test runs with the go command, but a test binary built with -c may
+	// run where it is missing; any other go list failure is a broken module.
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("the go command is not on PATH")
+	}
 	const self = "github.com/Azure/terraform-provider-azapi/internal/plugins/acceptance"
 	for pkg, banned := range map[string][]string{
 		"github.com/Azure/terraform-provider-azapi":                          {self},
@@ -19,7 +24,7 @@ func TestNotInProvider(t *testing.T) {
 	} {
 		out, err := exec.Command("go", "list", "-deps", pkg).Output()
 		if err != nil {
-			t.Skipf("go list: %v", err)
+			t.Fatalf("go list -deps %s: %v", pkg, err)
 		}
 		for _, dep := range strings.Fields(string(out)) {
 			for _, b := range banned {

@@ -38,7 +38,8 @@ const gatingRule = "acceptance:no-such-rule"
 // "plan" (cases that create nothing), "lifecycle" and "expensive". Offline
 // cases run in RequireCoverage only.
 //
-// Run skips unless TF_ACC and ARM_PLUGIN_ACC=1 are set; it needs
+// Run skips unless TF_ACC is set, to any non-empty value as
+// terraform-plugin-testing requires, and ARM_PLUGIN_ACC is exactly 1; it needs
 // ARM_TEST_LOCATION and Azure credentials the provider and the
 // DefaultAzureCredential chain accept, e.g. an Azure CLI login.
 func Run(t *testing.T, s Suite) {
@@ -146,17 +147,17 @@ func (r *runner) run(t *testing.T, steps []step) {
 		}
 		tcSteps[i] = r.testStep(t, i, prev, st)
 	}
-	last := steps[len(steps)-1]
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: r.rec.factories(),
 		Steps:                    tcSteps,
-		CheckDestroy: func(state *terraform.State) error {
-			if err := r.verify(len(steps)-1, last); err != nil {
-				return err
-			}
-			return r.checkGone(state)
-		},
+		CheckDestroy:             r.checkGone,
 	})
+	// Each step's PreConfig verifies the step before it; the last step is
+	// verified here. Destroying records no plugin diagnostics: the
+	// configuration is the last step's, and the plan of a destroy has none.
+	if err := r.verify(len(steps)-1, steps[len(steps)-1]); err != nil {
+		t.Error(err)
+	}
 }
 
 func (r *runner) testStep(t *testing.T, i int, prev *step, st step) resource.TestStep {
@@ -177,7 +178,9 @@ func (r *runner) testStep(t *testing.T, i int, prev *step, st step) resource.Tes
 	if st.action != "" {
 		check := plancheck.ExpectResourceAction(resourceAddress, st.action)
 		if st.plan {
-			ts.ConfigPlanChecks.PostApplyPreRefresh = []plancheck.PlanCheck{check}
+			// The refreshed plan, so that a replacement the refresh causes
+			// shows.
+			ts.ConfigPlanChecks.PostApplyPostRefresh = []plancheck.PlanCheck{check}
 		} else {
 			ts.ConfigPlanChecks.PreApply = []plancheck.PlanCheck{check}
 		}
@@ -297,12 +300,13 @@ func (r *runner) create(t toggle, body M) step {
 // evidence sends body with t, which disables the case's rules: the step
 // shows what Azure does with the request. It returns nil for NoEvidence, and
 // whether Azure applies the request.
-func (r *runner) evidence(t toggle, body M) (*step, bool) {
+func (r *runner) evidence(t toggle, body M) (st *step, applied bool) {
 	ev := r.c.Script.evidence
-	st := step{label: "evidence with " + t.String() + ": " + ev.String(), toggle: t, body: body, expect: r.absent()}
-	switch ev.kind {
-	case evidenceNone:
+	if ev.kind == evidenceNone {
 		return nil, false
+	}
+	st = &step{label: "evidence with " + t.String() + ": " + ev.String(), toggle: t, body: body, expect: r.absent()}
+	switch ev.kind {
 	case evidenceRejects:
 		st.err = regexp.MustCompile(ev.pattern)
 	case evidenceIgnores:
@@ -311,7 +315,7 @@ func (r *runner) evidence(t toggle, body M) (*step, bool) {
 	case evidenceAccepts:
 		st.checks = ev.checks
 	}
-	return &st, ev.kind != evidenceRejects
+	return st, ev.kind != evidenceRejects
 }
 
 // diagnosticSteps plan the body, or create from and plan the change: the
@@ -393,10 +397,18 @@ func (r *runner) requestSteps() []step {
 		action: plancheck.ResourceActionUpdate, checks: s.checks, expect: adjusted})
 }
 
+// genuineChange plans the script's changed body with t: a real change still
+// plans an update, so the rules do not hide every difference.
+func (r *runner) genuineChange(t toggle) step {
+	return step{label: "plan a genuine change with " + t.String(), toggle: t, body: r.c.Script.changed, plan: true, nonEmpty: true,
+		action: plancheck.ResourceActionUpdate}
+}
+
 func (r *runner) noDriftSteps() []step {
 	s := r.c.Script
 	return []step{
 		{label: "create with " + on().String(), toggle: on(), body: s.to, checks: s.checks},
+		r.genuineChange(on()),
 		{label: "refresh with " + r.off().String(), toggle: r.off(), body: s.to, plan: true, nonEmpty: true},
 	}
 }
@@ -409,6 +421,7 @@ func (r *runner) noDiffSteps() []step {
 	return []step{
 		{label: "create from with " + direct.String(), toggle: direct, body: s.from, checks: s.checks},
 		{label: "plan to with " + direct.String(), toggle: direct, body: s.to, plan: true},
+		r.genuineChange(direct),
 		{label: "plan to with " + r.unguarded().String(), toggle: r.unguarded(), body: s.to, plan: true, nonEmpty: true},
 	}
 }

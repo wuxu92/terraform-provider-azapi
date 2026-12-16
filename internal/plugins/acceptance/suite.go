@@ -155,10 +155,6 @@ const (
 	// OfflineIrreversible: reaching the branch leaves a resource that cannot
 	// be deleted, e.g. a locked immutability policy.
 	OfflineIrreversible
-	// OfflineUnreachable: a defensive branch for a prior state no
-	// configuration produces, e.g. a required property missing from the
-	// state, or a value the plugin already rejects on create.
-	OfflineUnreachable
 	offlineReasons
 )
 
@@ -168,7 +164,6 @@ var offlineNames = [...]string{
 	OfflineRegistration:      "the branch needs a subscription registration test subscriptions lack",
 	OfflineUnknownUntilApply: "the branch is for a value known only after apply",
 	OfflineIrreversible:      "reaching the branch leaves a resource that cannot be deleted",
-	OfflineUnreachable:       "the branch is for a prior state no configuration produces",
 }
 
 func (o Offline) String() string {
@@ -201,22 +196,6 @@ func (s Suite) version(c Case) string {
 		return c.Version
 	}
 	return s.Plugin.VerifiedThrough
-}
-
-// compiled returns the compiled plugin for version. plugins.NewRegistry
-// compiles a declaration into one plugin per version range its Versioned sets
-// mark out, each with the rules that apply in that range: a compiled plugin
-// is one of these.
-func (s Suite) compiled(version string) (*plugins.Plugin, error) {
-	r, err := plugins.NewRegistry(s.Plugin)
-	if err != nil {
-		return nil, err
-	}
-	p := r.Lookup(s.Plugin.Type, version)
-	if p == nil {
-		return nil, fmt.Errorf("plugin %s does not cover API version %s", s.Plugin.Type, version)
-	}
-	return p, nil
 }
 
 // tier names the subtest group a case runs in.

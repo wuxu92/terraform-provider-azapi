@@ -51,10 +51,6 @@ func (gv gatingVariant) planned(s Suite) M {
 	return s.Gating
 }
 
-// policyError is what the provider reports for a disabled rule no plugin
-// declares.
-const policyError = "no rule has ID"
-
 // gatingVariants are the variants for the suite's plugin. The registry is
 // the suite's: a variant whose API version no plugin covers gates out.
 func (s Suite) gatingVariants(r *plugins.Registry) []gatingVariant {
@@ -150,14 +146,14 @@ func (s Suite) gatingCases() []liveCase {
 	if err != nil {
 		return nil
 	}
-	out := []liveCase{{name: "policy", steps: func(rn *runner) []step { return s.policySteps(rn, r) }}}
+	out := []liveCase{{name: "policy", steps: func(*runner) []step { return s.policySteps(r) }}}
 	if c, ignored, ok := s.ignoreCase(); ok {
 		out = append(out, liveCase{name: "ignoreBodyChanges", c: c, steps: func(rn *runner) []step { return ignoreSteps(rn, ignored) }})
 	}
 	return out
 }
 
-func (s Suite) policySteps(rn *runner, r *plugins.Registry) []step {
+func (s Suite) policySteps(r *plugins.Registry) []step {
 	var ids []string
 	if p := r.Lookup(s.Plugin.Type, s.Plugin.VerifiedThrough); p != nil {
 		for _, info := range p.RuleInfos() {
@@ -197,7 +193,7 @@ func (s Suite) gatingErrors(r *plugins.Registry, gv gatingVariant) []string {
 		return nil
 	}
 	var ids []string
-	for _, f := range evaluate(p, version, gv.toggle, change{to: s.doc(Case{}, gv.planned(s))}, true, on()).errors() {
+	for _, f := range evaluate(p, version, gv.toggle, planRequest{to: s.doc(Case{}, gv.planned(s))}, true, on()).errors() {
 		if f.Rule != "" && !slices.Contains(ids, f.Rule) {
 			ids = append(ids, f.Rule)
 		}
@@ -226,7 +222,7 @@ func (s Suite) replayGating(r *plugins.Registry) []string {
 		}
 		var e evaluation
 		if p := r.Lookup(s.Plugin.Type, version); p != nil {
-			e = evaluate(p, version, gv.toggle, change{to: doc}, true, on())
+			e = evaluate(p, version, gv.toggle, planRequest{to: doc}, true, on())
 		}
 		errs := slices.DeleteFunc(e.errors(), func(f plugins.Finding) bool { return f.Rule == "" })
 		switch gv.outcome {
@@ -253,10 +249,10 @@ func (s Suite) replayGating(r *plugins.Registry) []string {
 	}
 	if c, ignored, ok := s.ignoreCase(); ok {
 		p := r.Lookup(s.Plugin.Type, s.version(c))
-		ch := change{from: s.doc(c, c.Script.from), to: s.doc(c, c.Script.to)}
-		t := on()
-		t.ignore = ignored
-		e := evaluate(p, s.version(c), t, ch, true, t)
+		req := planRequest{from: s.doc(c, c.Script.from), to: s.doc(c, c.Script.to)}
+		with := on()
+		with.ignore = ignored
+		e := evaluate(p, s.version(c), with, req, true, with)
 		if fs := slices.DeleteFunc(slices.Clone(e.findings), func(f plugins.Finding) bool { return !slices.Contains(c.Rules, f.Rule) }); len(fs) != 0 {
 			add("ignoreBodyChanges: with %v ignored, case %q still reports %s", ignored, c.Name, listFindings(fs))
 		}
@@ -292,13 +288,8 @@ func (s Suite) ignoreCase() (Case, []string, bool) {
 				continue
 			}
 			paths = append(paths, at)
-			if v, _ := plugins.Value(from, at); v != nil {
-				plugins.Set(to, at, deepCopy(v))
-			} else {
-				plugins.Delete(to, at)
-			}
 		}
-		if len(paths) != 0 && reflect.DeepEqual(normalize(from), normalize(to)) {
+		if len(paths) != 0 && reflect.DeepEqual(normalize(from), normalize(withoutIgnoredPaths(to, from, paths))) {
 			return c, paths, true
 		}
 	}

@@ -3,24 +3,13 @@ package acceptance
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
 	"github.com/Azure/terraform-provider-azapi/internal/provider"
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
-	"github.com/hashicorp/terraform-plugin-testing/plancheck"
-)
-
-// Summaries of the diagnostics azapi_resource reports for plugin findings.
-const (
-	summaryInvalid  = "Invalid configuration"
-	summaryWarning  = "Configuration warning"
-	summaryReplace  = "Resource replacement planned"
-	summaryAdjusted = "Request adjusted by resource plugin"
-	// summaryUnverified reports an Error finding of a plugin that is not
-	// verified for the resource's API version, as a warning.
-	summaryUnverified = "Configuration may be rejected by Azure"
 )
 
 type diagnostic struct {
@@ -70,14 +59,24 @@ func ruleMarker(id string) string {
 // expectation is a diagnostic a step must, or must not, report.
 type expectation struct {
 	summary string
-	// rules are the rules one of which the diagnostic must name; empty
-	// matches a diagnostic of no rule, e.g. the warning that names effects
-	// that do not run.
+	// rules are the rules that must each have a finding in a diagnostic of
+	// summary; empty matches a diagnostic of no rule, e.g. the warning that
+	// names effects that do not run.
 	rules []string
-	// fragment must appear in the detail line of the finding.
+	// fragment must appear in the detail line of the finding of one of
+	// rules.
 	fragment string
 	// absent requires that no diagnostic names any of rules.
 	absent bool
+}
+
+// severity is the severity azapi_resource reports a diagnostic of summary
+// with.
+func severity(summary string) tfprotov6.DiagnosticSeverity {
+	if summary == summaryInvalid {
+		return tfprotov6.DiagnosticSeverityError
+	}
+	return tfprotov6.DiagnosticSeverityWarning
 }
 
 func (e expectation) check(diags []diagnostic) error {
@@ -91,22 +90,36 @@ func (e expectation) check(diags []diagnostic) error {
 		}
 		return nil
 	}
+	var lines []string
 	for _, d := range diags {
-		if d.summary != e.summary {
-			continue
-		}
-		for _, line := range strings.Split(d.detail, "\n") {
-			if len(e.rules) == 0 && strings.Contains(line, e.fragment) {
-				return nil
-			}
-			for _, id := range e.rules {
-				if strings.Contains(line, ruleMarker(id)) && strings.Contains(line, e.fragment) {
-					return nil
-				}
-			}
+		if d.summary == e.summary && d.severity == severity(e.summary) {
+			lines = append(lines, strings.Split(d.detail, "\n")...)
 		}
 	}
-	return fmt.Errorf("no %q diagnostic of rules %v contains %q; diagnostics:\n%s", e.summary, e.rules, e.fragment, listDiagnostics(diags))
+	var problems []string
+	matched := false
+	for _, id := range e.rules {
+		fired := false
+		for _, line := range lines {
+			if strings.Contains(line, ruleMarker(id)) {
+				fired = true
+				matched = matched || strings.Contains(line, e.fragment)
+			}
+		}
+		if !fired {
+			problems = append(problems, fmt.Sprintf("rule %s has no finding in a %q diagnostic", id, e.summary))
+		}
+	}
+	if len(e.rules) == 0 {
+		matched = slices.ContainsFunc(lines, func(line string) bool { return strings.Contains(line, e.fragment) })
+	}
+	if !matched {
+		problems = append(problems, fmt.Sprintf("no %q diagnostic of rules %v contains %q", e.summary, e.rules, e.fragment))
+	}
+	if len(problems) != 0 {
+		return fmt.Errorf("%s; diagnostics:\n%s", strings.Join(problems, "; "), listDiagnostics(diags))
+	}
+	return nil
 }
 
 func listDiagnostics(diags []diagnostic) string {
@@ -152,11 +165,4 @@ func (r *recorder) factories() map[string]func() (tfprotov6.ProviderServer, erro
 			return recordingServer{ProviderServer: server, rec: r}, nil
 		},
 	}
-}
-
-// planCheck runs fn against the plan.
-type planCheck func(context.Context, plancheck.CheckPlanRequest) error
-
-func (f planCheck) CheckPlan(ctx context.Context, req plancheck.CheckPlanRequest, resp *plancheck.CheckPlanResponse) {
-	resp.Error = f(ctx, req)
 }

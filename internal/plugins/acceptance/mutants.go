@@ -42,7 +42,10 @@ func (s Suite) mutants(registry *plugins.Registry) []mutant {
 }
 
 // kills reports whether case c fails against m. A mutant the registry
-// rejects cannot ship, and one without a rule the case names fails it.
+// rejects cannot ship, and one that no longer covers the case's version
+// leaves it untested: both count as killed. Otherwise the case must fail when
+// replayed against the mutant; a mutant that drops a rule the case names
+// fails it only if the case sees the rule's effect go.
 func (s Suite) kills(m mutant, c Case) bool {
 	registry, err := plugins.NewRegistry(m.plugin)
 	if err != nil {
@@ -52,12 +55,6 @@ func (s Suite) kills(m mutant, c Case) bool {
 	cp := registry.Lookup(s.Plugin.Type, version)
 	if cp == nil {
 		return true
-	}
-	infos := ruleInfos(cp)
-	for _, id := range c.Rules {
-		if _, ok := infos[id]; !ok {
-			return true
-		}
 	}
 	ms := s
 	ms.Plugin = m.plugin
@@ -86,7 +83,8 @@ func customRuleIDs(p plugins.Plugin) map[string]bool {
 
 // declarationMutants returns p with each Validate check, Transition, Retired
 // value, Defaults entry and Versioned set removed in turn, also inside each
-// Versioned set.
+// Versioned set. A Versioned set whose range holds no version the plugin is
+// verified with has no mutants: no case runs there.
 func declarationMutants(p plugins.Plugin) []mutant {
 	var out []mutant
 	for _, rm := range ruleMutants(p.Rules) {
@@ -95,6 +93,9 @@ func declarationMutants(p plugins.Plugin) []mutant {
 		out = append(out, mutant{label: rm.label, plugin: m})
 	}
 	for i, v := range p.Versioned {
+		if !holdsVerified(&p, v.Versions) {
+			continue
+		}
 		m := p
 		m.Versioned = slices.Delete(slices.Clone(p.Versioned), i, i+1)
 		out = append(out, mutant{label: fmt.Sprintf("the Versioned rules for %s", v.Versions), plugin: m})

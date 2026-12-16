@@ -84,11 +84,11 @@ func init() {
 			live: (*runner).replaceSteps, replay: (*replay).replaces},
 		keepsInPlace: {name: "KeepsInPlace", change: true, effects: diagnostics, evidence: evidenceUnused,
 			live: (*runner).keepSteps, replay: (*replay).keeps},
-		preserves:     request("Preserves", "preserve_children:", true),
-		resends:       request("Resends", "resend_immutable:", true),
-		omits:         request("Omits", "omit_on_update:", true),
-		clears:        request("Clears", "clear_on_remove:", true),
-		sendsOnCreate: request("SendsOnCreate", "required_on_create:", false),
+		preserves:     request("Preserves", prefixPreserveChildren, true),
+		resends:       request("Resends", prefixResendImmutable, true),
+		omits:         request("Omits", prefixOmitOnUpdate, true),
+		clears:        request("Clears", prefixClearOnRemove, true),
+		sendsOnCreate: request("SendsOnCreate", prefixRequiredOnCreate, false),
 		noDrift: {name: "NoDrift", effects: []plugins.Effect{plugins.EffectDrift}, evidence: evidenceUnused,
 			live: (*runner).noDriftSteps, replay: (*replay).drift},
 		noDiff: {name: "NoDiff", change: true, effects: []plugins.Effect{plugins.EffectDrift}, evidence: evidenceUnused,
@@ -103,6 +103,8 @@ func init() {
 type Script struct {
 	kind     scriptKind
 	from, to M
+	// changed is a drift script's body with a genuine change.
+	changed  M
 	expect   string
 	evidence Evidence
 	checks   []RemoteCheck
@@ -212,10 +214,12 @@ func SendsOnCreate(body M, ev Evidence, checks ...RemoteCheck) Script {
 }
 
 // NoDrift creates body, which Azure writes differently as remote describes:
-// with the rules on the next plan is empty; with them off it is not. Offline,
-// remote is applied to body to make the document Azure returns.
-func NoDrift(body M, remote ...RemoteCheck) Script {
-	return Script{kind: noDrift, to: body, checks: remote}
+// with the rules on the next plan is empty; with them off it is not. changed
+// is body with a genuine change of the rules' properties: with the rules on,
+// its plan updates the resource, so the rules do not hide every difference.
+// Offline, remote is applied to body to make the document Azure returns.
+func NoDrift(body, changed M, remote ...RemoteCheck) Script {
+	return Script{kind: noDrift, to: body, changed: changed, checks: remote}
 }
 
 // NoDiff creates from, as another client writes the resource past the checks
@@ -223,8 +227,9 @@ func NoDrift(body M, remote ...RemoteCheck) Script {
 // the same resource written differently: with the rules on the plan is
 // empty; with them off it is not. remote holds for from as Azure returns it,
 // and offline it is applied to from to make the document Azure returns.
-func NoDiff(from, to M, remote ...RemoteCheck) Script {
-	return Script{kind: noDiff, from: from, to: to, checks: remote}
+// changed is to with a genuine change, as for NoDrift.
+func NoDiff(from, to, changed M, remote ...RemoteCheck) Script {
+	return Script{kind: noDiff, from: from, to: to, changed: changed, checks: remote}
 }
 
 // validateScript reports script shapes the live steps cannot run.
@@ -259,6 +264,9 @@ func (c Case) validateScript() []string {
 	if s.kind == noDrift || s.kind == noDiff {
 		if len(s.checks) == 0 {
 			add("%s needs the remote values Azure writes differently", s)
+		}
+		if s.changed == nil {
+			add("%s needs a body with a genuine change", s)
 		}
 		for _, rc := range s.checks {
 			if rc.kind == remoteLen {
