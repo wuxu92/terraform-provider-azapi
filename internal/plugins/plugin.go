@@ -77,7 +77,8 @@ type Rules struct {
 	// use instead.
 	Unsupported string
 	// Validate maps a path to checks applied to every known, non-null value at
-	// that path.
+	// that path. A failing check is an error, except KnownValues and checks
+	// wrapped in AsWarning, which report warnings.
 	Validate map[string][]Check
 	// Deprecated maps a path to a message reported as a warning for every
 	// known, non-null value at that path.
@@ -96,8 +97,9 @@ type Rules struct {
 	// value may change, checked on create and update. Array markers are not
 	// allowed.
 	Transitions map[string][]Transition
-	// Retired lists values Azure no longer accepts: an error when the plan
-	// introduces one, a warning when the resource already has it.
+	// Retired lists values Azure no longer accepts, or still accepts but
+	// advises against: an error when the plan introduces one, a warning when
+	// the resource already has it or the retirement's Severity is Warning.
 	Retired []Retirement
 	// CustomizeDiff decides plan-time outcomes that the declarative rules
 	// cannot express.
@@ -119,6 +121,7 @@ type Rules struct {
 	ResendImmutable []RequestRule
 	// OmitOnUpdate lists properties an update request omits: the API applies
 	// them only when it creates the resource and mishandles them on update.
+	// With SendChanges, only a value that is the same as Azure's is omitted.
 	// The configured value stays in the plan and state. Array markers are not
 	// allowed.
 	OmitOnUpdate []RequestRule
@@ -306,15 +309,18 @@ func (p *Plugin) compile() error {
 		}
 		rule := validateRule{id: "validate:" + raw, raw: raw, path: parsed}
 		for _, check := range checks {
+			if nestsDirectCheck(check) {
+				return fmt.Errorf("validate path %q: KnownValues and AsWarning must be direct checks, not inside All, Any or AsWarning", raw)
+			}
 			sc := severityCheck{check: check}
-			if _, ok := check.(knownValues); ok {
+			if w, ok := check.(warning); ok {
+				sc = severityCheck{check: w.check, severity: Warning}
+			}
+			if _, ok := sc.check.(knownValues); ok {
 				rule.known = true
 				sc.severity = Warning
 			}
-			if nestsKnownValues(check) {
-				return fmt.Errorf("validate path %q: KnownValues must be a direct check, not inside All or Any", raw)
-			}
-			if rel, ok := check.(interface{ relativePaths() []string }); ok {
+			if rel, ok := sc.check.(interface{ relativePaths() []string }); ok {
 				for _, key := range rel.relativePaths() {
 					if _, err := ref("validate", raw+"[]."+key, true); err != nil {
 						return err
@@ -426,6 +432,9 @@ func (p *Plugin) compile() error {
 		if ret.Since != "" {
 			summary = fmt.Sprintf("%s retired from %s: %s", strings.Join(ret.Values, ", "), ret.Since, ret.Message)
 		}
+		if ret.Severity == Warning {
+			summary = "warning: " + summary
+		}
 		if err := info("retired:"+ret.Path, EffectDiagnostics, ret.Path, summary); err != nil {
 			return err
 		}
@@ -460,8 +469,15 @@ func (p *Plugin) compile() error {
 			if err != nil {
 				return nil, err
 			}
+			if rule.SendChanges && kind != "omit_on_update" {
+				return nil, fmt.Errorf("%s path %q: SendChanges is for OmitOnUpdate only", kind, rule.Path)
+			}
 			id := kind + ":" + rule.Path
-			if err := info(id, EffectRequest, rule.Path, summary); err != nil {
+			ruleSummary := summary
+			if rule.SendChanges {
+				ruleSummary = "is sent on update only when it differs from the value Azure has"
+			}
+			if err := info(id, EffectRequest, rule.Path, ruleSummary); err != nil {
 				return nil, err
 			}
 			out = append(out, requestRule{id: id, path: parsed, RequestRule: rule})

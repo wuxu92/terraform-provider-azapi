@@ -118,11 +118,12 @@ func immutability(state any) M {
 	return M{"enabled": true, "immutabilityPolicy": policy}
 }
 
-// warns is a case for a KnownValues check: Azure rejects a value its API
-// definition does not list.
+// warns is a case for a warning on create, with what Azure does without it:
+// for a KnownValues check, Azure rejects a value its API definition does not
+// list.
 func warns(name, rule string, body M, value string, ev acceptance.Evidence) acceptance.Case {
 	return acceptance.Case{
-		Name: name, Rules: []string{"validate:" + rule},
+		Name: name, Rules: []string{rule},
 		Script: acceptance.WarnsOnCreate(body, value, ev),
 	}
 }
@@ -164,7 +165,7 @@ func storageAccountsSuite() acceptance.Suite {
 			account(M{"networkAcls": acls(M{"resourceAccessRules": []any{M{
 				"tenantId": "72031ed9-9b48-4bb7-804a-0d1a2a44e7be", "resourceId": "not-an-id",
 			}}})}), "resource ID", acceptance.AzureRejects(`Values for request parameters are invalid: networkAcls\.resourceAccessRules\[\*\]\.resourceId`)),
-		flags("resourceAccessRuleTenantNotUUID", []string{"validate:properties.networkAcls.resourceAccessRules[].tenantId"},
+		warns("resourceAccessRuleTenantNotUUID", "validate:properties.networkAcls.resourceAccessRules[].tenantId",
 			account(M{"networkAcls": acls(M{"resourceAccessRules": []any{M{"tenantId": "contoso", "resourceId": acceptance.Expr(
 				`"/subscriptions/${data.azapi_client_config.current.subscription_id}/resourceGroups/${azapi_resource.resourceGroup.name}/providers/Microsoft.Synapse/workspaces/ws"`,
 				"/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Synapse/workspaces/ws")}}})}),
@@ -193,26 +194,26 @@ func storageAccountsSuite() acceptance.Suite {
 				})},
 			}, "https", acceptance.AzureRejects(cmkUnreachable)),
 		},
-		flags("domainGUIDNotUUID", []string{"validate:properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainGuid"},
+		warns("domainGUIDNotUUID", "validate:properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainGuid",
 			ad(M{"directoryServiceOptions": "None", "activeDirectoryProperties": M{
 				"domainName": "contoso.com", "domainGuid": "contoso", "netBiosDomainName": "contoso", "forestName": "contoso.com",
 				"domainSid": "S-1-5-21-1-2-3", "azureStorageSid": "S-1-5-21-1-2-3-4",
 			}}), "UUID", acceptance.AzureAccepts(acceptance.Remote("properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainGuid", "contoso"))),
-		warns("kindUnknown", "kind", accountOf("StorageV3", "Standard_LRS", M{}), "StorageV3", acceptance.AzureRejects(`Account property kind is invalid for the request`)),
-		warns("skuUnknown", "sku.name", accountOf("StorageV2", "Standard_XRS", M{}), "Standard_XRS", acceptance.AzureRejects(`AccountType Standard_XRS is invalid`)),
-		warns("allowedCopyScopeUnknown", "properties.allowedCopyScope", account(M{"allowedCopyScope": "Anywhere"}), "Anywhere", acceptance.AzureRejects(`The value 'Anywhere' is not allowed for property AllowedCopyScope`)),
-		warns("dnsEndpointTypeUnknown", "properties.dnsEndpointType", account(M{"dnsEndpointType": "Custom"}), "Custom", acceptance.AzureRejects(`The value 'Custom' is not allowed for property DnsEndpointType`)),
-		warns("minimumTLSVersionUnknown", "properties.minimumTlsVersion", account(M{"minimumTlsVersion": "TLS1_9"}), "TLS1_9", acceptance.AzureRejects(`The value 'TLS1_9' is not allowed for property MinimumTlsVersion`)),
-		warns("bypassUnknown", "properties.networkAcls.bypass",
+		warns("kindUnknown", "validate:kind", accountOf("StorageV3", "Standard_LRS", M{}), "StorageV3", acceptance.AzureRejects(`Account property kind is invalid for the request`)),
+		warns("skuUnknown", "validate:sku.name", accountOf("StorageV2", "Standard_XRS", M{}), "Standard_XRS", acceptance.AzureRejects(`AccountType Standard_XRS is invalid`)),
+		warns("allowedCopyScopeUnknown", "validate:properties.allowedCopyScope", account(M{"allowedCopyScope": "Anywhere"}), "Anywhere", acceptance.AzureRejects(`The value 'Anywhere' is not allowed for property AllowedCopyScope`)),
+		warns("dnsEndpointTypeUnknown", "validate:properties.dnsEndpointType", account(M{"dnsEndpointType": "Custom"}), "Custom", acceptance.AzureRejects(`The value 'Custom' is not allowed for property DnsEndpointType`)),
+		warns("minimumTLSVersionUnknown", "validate:properties.minimumTlsVersion", account(M{"minimumTlsVersion": "TLS1_9"}), "TLS1_9", acceptance.AzureRejects(`The value 'TLS1_9' is not allowed for property MinimumTlsVersion`)),
+		warns("bypassUnknown", "validate:properties.networkAcls.bypass",
 			account(M{"networkAcls": acls(M{"bypass": "AzureServices, Everything"})}), "AzureServices, Everything", acceptance.AzureRejects(`RequestIsNotValidJson`)),
-		warns("publicNetworkAccessUnknown", "properties.publicNetworkAccess", account(M{"publicNetworkAccess": "Sometimes"}), "Sometimes", acceptance.AzureRejects(`The value 'Sometimes' is not allowed for property PublicNetworkAccess`)),
-		warns("routingChoiceUnknown", "properties.routingPreference.routingChoice",
+		warns("publicNetworkAccessUnknown", "validate:properties.publicNetworkAccess", account(M{"publicNetworkAccess": "Sometimes"}), "Sometimes", acceptance.AzureRejects(`The value 'Sometimes' is not allowed for property PublicNetworkAccess`)),
+		warns("routingChoiceUnknown", "validate:properties.routingPreference.routingChoice",
 			account(M{"routingPreference": M{"routingChoice": "Scenic"}}), "Scenic", acceptance.AzureRejects(`The value 'Scenic' is not allowed for property RoutingChoices`)),
-		warns("sasExpirationActionUnknown", "properties.sasPolicy.expirationAction",
+		warns("sasExpirationActionUnknown", "validate:properties.sasPolicy.expirationAction",
 			account(M{"sasPolicy": M{"sasExpirationPeriod": "1.00:00:00", "expirationAction": "Explode"}}), "Explode", acceptance.AzureRejects(`Values for request parameters are invalid: sasPolicy\.expirationAction`)),
-		warns("queueKeyTypeUnknown", "properties.encryption.services.queue.keyType",
+		warns("queueKeyTypeUnknown", "validate:properties.encryption.services.queue.keyType",
 			account(M{"encryption": encryption(M{"queue": M{"keyType": "Tenant"}}, nil)}), "Tenant", acceptance.AzureRejects(`RequestIsNotValidJson`)),
-		warns("tableKeyTypeUnknown", "properties.encryption.services.table.keyType",
+		warns("tableKeyTypeUnknown", "validate:properties.encryption.services.table.keyType",
 			account(M{"encryption": encryption(M{"table": M{"keyType": "Tenant"}}, nil)}), "Tenant", acceptance.AzureRejects(`RequestIsNotValidJson`)),
 		{
 			// On create the first-set transition rejects every state but
@@ -222,9 +223,9 @@ func storageAccountsSuite() acceptance.Suite {
 				account(M{"immutableStorageWithVersioning": immutability("Frozen")}), "Frozen",
 				acceptance.AzureRejects(`The value 'Frozen' is not allowed for property ImmutabilityPolicyState`)),
 		},
-		warns("defaultSharePermissionUnknown", "properties.azureFilesIdentityBasedAuthentication.defaultSharePermission",
+		warns("defaultSharePermissionUnknown", "validate:properties.azureFilesIdentityBasedAuthentication.defaultSharePermission",
 			ad(M{"directoryServiceOptions": "None", "defaultSharePermission": "Everything"}), "Everything", acceptance.AzureRejects(`The value 'Everything' is not allowed for property DefaultSharePermission`)),
-		warns("directoryServiceOptionsUnknown", "properties.azureFilesIdentityBasedAuthentication.directoryServiceOptions",
+		warns("directoryServiceOptionsUnknown", "validate:properties.azureFilesIdentityBasedAuthentication.directoryServiceOptions",
 			ad(M{"directoryServiceOptions": "LDAP"}), "LDAP", acceptance.AzureRejects(`The value 'LDAP' is not allowed for property DirectoryServiceOptions`)),
 
 		// Defaults: setting the value Azure has when omitted is not a change.
@@ -266,12 +267,12 @@ func storageAccountsSuite() acceptance.Suite {
 				acceptance.AzureRejects(`The value 'AzureDnsZone' is not allowed for property dnsEndpointType`)),
 		},
 		{
-			// Without the replacement, the update omits the property and Azure
-			// keeps the account without infrastructure encryption, with no drift.
+			// Without the replacement, the update sends the changed value, as
+			// omit_on_update omits only an unchanged one, and Azure rejects it.
 			Name: "requireInfrastructureEncryptionReplaces", Rules: []string{"force_new:properties.encryption.requireInfrastructureEncryption"},
 			Script: acceptance.ReplacesOnChange(account(M{"encryption": encryption(nil, nil)}),
 				account(M{"encryption": encryption(nil, M{"requireInfrastructureEncryption": true})}),
-				acceptance.AzureAccepts(acceptance.RemoteAbsent("properties.encryption.requireInfrastructureEncryption"))),
+				readOnly("requireInfrastructureEncryption")),
 		},
 		{
 			Name: "queueKeyTypeReplaces", Rules: []string{"force_new:properties.encryption.services.queue.keyType"},
@@ -305,7 +306,7 @@ func storageAccountsSuite() acceptance.Suite {
 			"Premium_LRS StorageV2", acceptance.AzureRejects(`The value 'True' is not allowed for property isHnsEnabled`)),
 		flags("extendedGroupsWithoutNfs", []string{"requirement:properties.enableExtendedGroups:nfs"},
 			account(M{"enableExtendedGroups": true, "supportsHttpsTrafficOnly": false}), "isNfsV3Enabled", acceptance.AzureRejects(`The value 'True' is not allowed for property enableExtendedGroups`)),
-		flags("extendedGroupsWithHttpsOnly", []string{"requirement:properties.enableExtendedGroups:https"},
+		warns("extendedGroupsWithHttpsOnly", "requirement:properties.enableExtendedGroups:https",
 			account(M{"enableExtendedGroups": true, "isHnsEnabled": true, "isNfsV3Enabled": true, "networkAcls": acls(nil)}),
 			"supportsHttpsTrafficOnly", acceptance.AzureAccepts(
 				acceptance.Remote("properties.supportsHttpsTrafficOnly", true), acceptance.Remote("properties.enableExtendedGroups", true))),
@@ -417,8 +418,8 @@ func storageAccountsSuite() acceptance.Suite {
 		},
 
 		// Retired.
-		flags("minimumTLS10", []string{"retired:properties.minimumTlsVersion"}, account(M{"minimumTlsVersion": "TLS1_0"}), "TLS1_0, which is retired", acceptance.AzureAccepts(acceptance.Remote("properties.minimumTlsVersion", "TLS1_0"))),
-		flags("minimumTLS11", []string{"retired:properties.minimumTlsVersion"}, account(M{"minimumTlsVersion": "TLS1_1"}), "TLS1_1, which is retired", acceptance.AzureAccepts(acceptance.Remote("properties.minimumTlsVersion", "TLS1_1"))),
+		warns("minimumTLS10", "retired:properties.minimumTlsVersion", account(M{"minimumTlsVersion": "TLS1_0"}), "TLS1_0, which is retired", acceptance.AzureAccepts(acceptance.Remote("properties.minimumTlsVersion", "TLS1_0"))),
+		warns("minimumTLS11", "retired:properties.minimumTlsVersion", account(M{"minimumTlsVersion": "TLS1_1"}), "TLS1_1, which is retired", acceptance.AzureAccepts(acceptance.Remote("properties.minimumTlsVersion", "TLS1_1"))),
 
 		// sku_change.
 		{
@@ -451,6 +452,20 @@ func storageAccountsSuite() acceptance.Suite {
 			),
 		},
 
+		{
+			// An account created with the property keeps it when an update
+			// omits it; Azure accepts it unchanged too, so the omission only
+			// has to be harmless here.
+			Name: "encryptionUpdateOmitsUnchangedInfrastructureEncryption", Rules: []string{"omit_on_update:properties.encryption.requireInfrastructureEncryption"},
+			Script: acceptance.Omits(
+				account(M{"accessTier": "Hot", "encryption": encryption(nil, M{"requireInfrastructureEncryption": true})}),
+				account(M{"accessTier": "Cool", "encryption": encryption(nil, M{"requireInfrastructureEncryption": true})}),
+				acceptance.AzureAccepts(acceptance.Remote("properties.encryption.requireInfrastructureEncryption", true), acceptance.Remote("properties.accessTier", "Cool")),
+				acceptance.Remote("properties.encryption.requireInfrastructureEncryption", true),
+				acceptance.Remote("properties.accessTier", "Cool"),
+			),
+		},
+
 		// Drift.
 		{
 			Name: "bypassWrittenDifferently", Rules: []string{"equivalent:properties.networkAcls.bypass"},
@@ -476,7 +491,7 @@ func storageAccountsSuite() acceptance.Suite {
     error_message_regex = ["PendingTransactionAlreadyExists", "StorageAccountOperationInProgress", "StorageAccountAlreadyTaken"]
   }`,
 		},
-		Gating: account(M{"minimumTlsVersion": "TLS1_0"}),
+		Gating: account(M{"networkAcls": acls(M{"ipRules": []any{M{"value": "10.0.0.1"}}})}),
 		Cases:  cases,
 	}
 }

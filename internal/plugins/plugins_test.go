@@ -101,6 +101,8 @@ func TestNewRegistryRejects(t *testing.T) {
 		"default without value":               withRules(plugins.Rules{Defaults: map[string]any{"properties.a": nil}}),
 		"array in PreserveChildren":           withRules(plugins.Rules{PreserveChildren: []plugins.RequestRule{{Path: "properties.items[].a", Evidence: "e"}}}),
 		"request rule without evidence":       withRules(plugins.Rules{OmitOnUpdate: []plugins.RequestRule{{Path: "properties.a"}}}),
+		"SendChanges outside OmitOnUpdate":    withRules(plugins.Rules{PreserveChildren: []plugins.RequestRule{{Path: "properties.a", Evidence: "e", SendChanges: true}}}),
+		"AsWarning inside All":                withRules(plugins.Rules{Validate: map[string][]plugins.Check{"name": {plugins.All(plugins.AsWarning(plugins.UUID))}}}),
 		"resend immutable outside ForceNew":   withRules(plugins.Rules{ResendImmutable: []plugins.RequestRule{{Path: "properties.a", Evidence: "e"}}}),
 		"required on create without upstream": withRules(plugins.Rules{RequiredOnCreate: []plugins.RequiredValue{{Path: "properties.a", Value: 1, Evidence: "e"}}}),
 		"duplicate custom rule IDs": withRules(plugins.Rules{CustomizeDiff: []plugins.CustomRule{
@@ -324,6 +326,7 @@ func TestValidate(t *testing.T) {
 			"properties.rules[].cidr":  {plugins.IPv4OrCIDR()},
 			"properties.tags[]":        {plugins.OneOfIgnoreCase("Red", "Blue")},
 			"properties.retentionDays": {plugins.IntBetween(7, 90)},
+			"properties.tenantId":      {plugins.AsWarning(plugins.UUID)},
 		},
 		Deprecated: map[string]string{"properties.legacy": "is deprecated; use properties.modern"},
 	})
@@ -339,6 +342,7 @@ func TestValidate(t *testing.T) {
 			},
 			"tags":          []any{"red", "BLUE", "green", plugins.Unknown},
 			"retentionDays": 7.5,
+			"tenantId":      "contoso",
 			"legacy":        false,
 		},
 	}
@@ -356,6 +360,7 @@ func TestValidate(t *testing.T) {
 		{"validate:properties.retentionDays", "properties.retentionDays", plugins.Error},
 		{"validate:properties.rules[].cidr", "properties.rules[1].cidr", plugins.Error},
 		{"validate:properties.tags[]", "properties.tags[2]", plugins.Error},
+		{"validate:properties.tenantId", "properties.tenantId", plugins.Warning},
 		{"deprecated:properties.legacy", "properties.legacy", plugins.Warning},
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -687,9 +692,9 @@ func TestPlanDiffTransitions(t *testing.T) {
 }
 
 func TestPlanDiffRetired(t *testing.T) {
-	retired := func(since string) *plugins.Plugin {
+	retired := func(since string, severity plugins.Severity) *plugins.Plugin {
 		return testPlugin(t, plugins.Rules{Retired: []plugins.Retirement{
-			{Path: "properties.tls", Values: []string{"TLS1_0"}, Since: since, Message: "use TLS1_2"},
+			{Path: "properties.tls", Values: []string{"TLS1_0"}, Since: since, Message: "use TLS1_2", Severity: severity},
 		}})
 	}
 	tls := func(v string) map[string]any { return props(map[string]any{"tls": v}) }
@@ -697,18 +702,20 @@ func TestPlanDiffRetired(t *testing.T) {
 	cases := []struct {
 		name           string
 		since, date    string
+		severity       plugins.Severity
 		prior, planned map[string]any
 		want           []plugins.Finding
 	}{
-		{"create", "", "", nil, tls("tls1_0"), []plugins.Finding{{Rule: rule, Path: "properties.tls", Message: "is tls1_0, which is retired: use TLS1_2"}}},
-		{"change to retired", "", "", tls("TLS1_2"), tls("TLS1_0"), []plugins.Finding{{Rule: rule, Path: "properties.tls", Message: "is TLS1_0, which is retired: use TLS1_2"}}},
-		{"kept", "2000-01-01", "2026-01-01", tls("TLS1_0"), tls("TLS1_0"), []plugins.Finding{{Rule: rule, Path: "properties.tls", Message: "is TLS1_0, which is retired: use TLS1_2", Severity: plugins.Warning}}},
-		{"since without a date", "2000-01-01", "", nil, tls("TLS1_0"), nil},
-		{"not yet retired", "2999-01-01", "2026-01-01", nil, tls("TLS1_0"), nil},
-		{"other value", "", "", nil, tls("TLS1_2"), nil},
+		{"create", "", "", plugins.Error, nil, tls("tls1_0"), []plugins.Finding{{Rule: rule, Path: "properties.tls", Message: "is tls1_0, which is retired: use TLS1_2"}}},
+		{"change to retired", "", "", plugins.Error, tls("TLS1_2"), tls("TLS1_0"), []plugins.Finding{{Rule: rule, Path: "properties.tls", Message: "is TLS1_0, which is retired: use TLS1_2"}}},
+		{"kept", "2000-01-01", "2026-01-01", plugins.Error, tls("TLS1_0"), tls("TLS1_0"), []plugins.Finding{{Rule: rule, Path: "properties.tls", Message: "is TLS1_0, which is retired: use TLS1_2", Severity: plugins.Warning}}},
+		{"since without a date", "2000-01-01", "", plugins.Error, nil, tls("TLS1_0"), nil},
+		{"not yet retired", "2999-01-01", "2026-01-01", plugins.Error, nil, tls("TLS1_0"), nil},
+		{"other value", "", "", plugins.Error, nil, tls("TLS1_2"), nil},
+		{"warning severity on create", "", "", plugins.Warning, nil, tls("TLS1_0"), []plugins.Finding{{Rule: rule, Path: "properties.tls", Message: "is TLS1_0, which is retired: use TLS1_2", Severity: plugins.Warning}}},
 	}
 	for _, c := range cases {
-		if got := retired(c.since).PlanDiff(plugins.Diff{Prior: c.prior, Planned: c.planned, Date: c.date}).Findings; !reflect.DeepEqual(got, c.want) {
+		if got := retired(c.since, c.severity).PlanDiff(plugins.Diff{Prior: c.prior, Planned: c.planned, Date: c.date}).Findings; !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s: findings = %+v, want %+v", c.name, got, c.want)
 		}
 	}
@@ -821,6 +828,51 @@ func TestPutNeedsRemote(t *testing.T) {
 	if testPlugin(t, plugins.Rules{OmitOnUpdate: []plugins.RequestRule{{Path: "properties.mode", Evidence: "e"}}}).PutNeedsRemote(props(map[string]any{}), nil, nil) {
 		t.Error("OmitOnUpdate alone: PutNeedsRemote = true, want false")
 	}
+}
+
+// TestOmitOnUpdateSendChanges checks that a SendChanges rule omits only a
+// value that is the same as Azure's, Defaults included, and sends a change.
+func TestOmitOnUpdateSendChanges(t *testing.T) {
+	p := testPlugin(t, plugins.Rules{
+		Defaults:     map[string]any{"properties.infra": false},
+		OmitOnUpdate: []plugins.RequestRule{{Path: "properties.infra", Evidence: "e", SendChanges: true}},
+	})
+	const rule = "omit_on_update:properties.infra"
+	infra := func(v any) map[string]any { return props(map[string]any{"infra": v, "other": 1}) }
+	cases := []struct {
+		name     string
+		body     map[string]any
+		remote   map[string]any
+		omitted  bool
+		planEdit bool
+	}{
+		{"same as Azure", infra(true), infra(true), true, true},
+		{"same as the default", infra(false), props(map[string]any{}), true, true},
+		{"changed", infra(true), infra(false), false, true},
+		{"changed from the default", infra(true), props(map[string]any{}), false, true},
+		{"without remote values", infra(true), nil, false, true},
+		{"not sent", props(map[string]any{"other": 1}), infra(true), false, false},
+	}
+	for _, c := range cases {
+		if got, want := p.PutNeedsRemote(c.body, nil, nil), c.planEdit; got != want {
+			t.Errorf("%s: PutNeedsRemote = %v, want %v", c.name, got, want)
+		}
+		if got := len(p.PlannedEdits(c.body, true, nil, nil)) == 1; got != c.planEdit {
+			t.Errorf("%s: planned edit = %v, want %v", c.name, got, c.planEdit)
+		}
+		sent := lookupInfra(c.body)
+		edits := p.PreparePut(&plugins.Put{Body: c.body, Update: true, Remote: c.remote}, nil)
+		if got := len(edits) == 1 && edits[0].Rule == rule; got != c.omitted {
+			t.Errorf("%s: omitted = %v, want %v (edits %v)", c.name, got, c.omitted, edits)
+		}
+		if after := lookupInfra(c.body); (c.omitted && after != nil) || (!c.omitted && after != sent) {
+			t.Errorf("%s: infra after PreparePut = %v, sent %v, want omitted %v", c.name, after, sent, c.omitted)
+		}
+	}
+}
+
+func lookupInfra(body map[string]any) any {
+	return body["properties"].(map[string]any)["infra"]
 }
 
 // TestClearOnRemoveOwned checks that only values the configuration set are

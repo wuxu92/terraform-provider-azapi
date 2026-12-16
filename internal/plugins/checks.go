@@ -561,18 +561,36 @@ func (a anyChecks) Check(v any) error {
 	return err
 }
 
-// nestsKnownValues reports whether c combines a KnownValues check, which only
-// works as a direct check of a Validate path.
-func nestsKnownValues(c Check) bool {
+// AsWarning reports the errors of check as warnings rather than errors, for a
+// value the API accepts and stores although it is likely a mistake, e.g. a
+// tenant ID that is not a UUID. It must be a direct check of a Validate path,
+// not inside All or Any.
+func AsWarning(check Check) Check {
+	return warning{check: check}
+}
+
+type warning struct{ check Check }
+
+func (w warning) Check(v any) error { return w.check.Check(v) }
+
+// nestsDirectCheck reports whether c combines a KnownValues or AsWarning
+// check, which only work as direct checks of a Validate path.
+func nestsDirectCheck(c Check) bool {
 	var children []Check
 	switch c := c.(type) {
 	case allChecks:
 		children = c
 	case anyChecks:
 		children = c
+	case warning:
+		children = []Check{c.check}
 	}
 	for _, child := range children {
-		if _, ok := child.(knownValues); ok || nestsKnownValues(child) {
+		switch child.(type) {
+		case knownValues, warning:
+			return true
+		}
+		if nestsDirectCheck(child) {
 			return true
 		}
 	}
@@ -618,6 +636,8 @@ func describeCheck(c Check) string {
 		return fmt.Sprintf("must be a %q-separated list of [%s]", c.sep, strings.Join(c.values, ", "))
 	case uniqueBy:
 		return "items must be unique by " + strings.Join(c.keys, ", ")
+	case warning:
+		return describeCheck(c.check) + ", as a warning"
 	case allChecks:
 		return describeChecks(c)
 	case anyChecks:

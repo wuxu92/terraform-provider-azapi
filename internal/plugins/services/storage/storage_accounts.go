@@ -22,12 +22,14 @@ func StorageAccounts() plugins.Plugin {
 				"properties.networkAcls.ipRules[].value":                  {plugins.IPv4OrCIDR(plugins.MaxPrefix(30), plugins.PublicOnly())},
 				"properties.networkAcls.virtualNetworkRules[].id":         {plugins.ResourceID("Microsoft.Network/virtualNetworks/subnets")},
 				"properties.networkAcls.resourceAccessRules[].resourceId": {plugins.ResourceID()},
-				"properties.networkAcls.resourceAccessRules[].tenantId":   {plugins.UUID},
+				// Azure accepts and stores a tenant ID or domain GUID that is
+				// not a UUID, so these only warn.
+				"properties.networkAcls.resourceAccessRules[].tenantId": {plugins.AsWarning(plugins.UUID)},
 				"properties.encryption.identity.userAssignedIdentity": {
 					plugins.ResourceID("Microsoft.ManagedIdentity/userAssignedIdentities"),
 				},
 				"properties.encryption.keyvaultproperties.keyvaulturi":                                  {plugins.URL("https")},
-				"properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainGuid": {plugins.UUID},
+				"properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainGuid": {plugins.AsWarning(plugins.UUID)},
 				"kind":                                         {plugins.KnownValues()},
 				"sku.name":                                     {plugins.KnownValues()},
 				"properties.allowedCopyScope":                  {plugins.KnownValues()},
@@ -99,11 +101,12 @@ func StorageAccounts() plugins.Plugin {
 					Message: "cannot be true unless `properties.isNfsV3Enabled` is true",
 				},
 				{
-					ID:      "requirement:properties.enableExtendedGroups:https",
-					Path:    "properties.enableExtendedGroups",
-					When:    plugins.Equal("properties.enableExtendedGroups", true),
-					Then:    plugins.Equal("properties.supportsHttpsTrafficOnly", false),
-					Message: "cannot be true unless `properties.supportsHttpsTrafficOnly` is false (it defaults to true)",
+					ID:       "requirement:properties.enableExtendedGroups:https",
+					Path:     "properties.enableExtendedGroups",
+					When:     plugins.Equal("properties.enableExtendedGroups", true),
+					Then:     plugins.Equal("properties.supportsHttpsTrafficOnly", false),
+					Message:  "should not be true unless `properties.supportsHttpsTrafficOnly` is false (it defaults to true): Azure accepts the combination, but NFSv3 needs secure transfer disabled",
+					Severity: plugins.Warning,
 				},
 				{
 					Path:    "properties.largeFileSharesState",
@@ -179,10 +182,13 @@ func StorageAccounts() plugins.Plugin {
 						Message: "is removed from the configuration, but Azure keeps the existing SAS policy: it cannot be removed once set"},
 				},
 			},
+			// Azure still accepts and stores TLS1_0 and TLS1_1, and new
+			// accounts default to TLS1_0, so the retirement only warns.
 			Retired: []plugins.Retirement{{
-				Path:    "properties.minimumTlsVersion",
-				Values:  []string{"TLS1_0", "TLS1_1"},
-				Message: "Azure Storage no longer supports TLS 1.0 and 1.1; use TLS1_2",
+				Path:     "properties.minimumTlsVersion",
+				Values:   []string{"TLS1_0", "TLS1_1"},
+				Message:  "Azure Storage no longer supports TLS 1.0 and 1.1; use TLS1_2",
+				Severity: plugins.Warning,
 			}},
 			CustomizeDiff: []plugins.CustomRule{{
 				ID:      "sku_change",
@@ -194,7 +200,11 @@ func StorageAccounts() plugins.Plugin {
 			OmitOnUpdate: []plugins.RequestRule{{
 				Path: "properties.encryption.requireInfrastructureEncryption",
 				Evidence: "seen live with API version 2025-06-01: an update that sends the property is rejected as read-only " +
-					"(AccountPropertyCannotBeUpdated) when the account was created without it, and an update that omits it keeps Azure's value",
+					"when the account was created without it, even with Azure's value false, and an update that omits it keeps Azure's value; " +
+					"an update that sends a changed value is rejected as read-only",
+				// A change is sent, so Azure rejects it instead of the update
+				// dropping it when ForceNew does not replace the account.
+				SendChanges: true,
 			}},
 			Equivalent: map[string]plugins.Equivalence{
 				"properties.networkAcls.bypass": plugins.CSVSetIgnoreCase(","),

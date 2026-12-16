@@ -246,9 +246,9 @@ Drift:
 Validation:
 
 - `properties.networkAcls.ipRules[*].value`: a public IPv4 address, or a public IPv4 CIDR block with a prefix of /30 or shorter.
-- `properties.networkAcls.virtualNetworkRules[*].id`: a subnet resource ID. `properties.networkAcls.resourceAccessRules[*].resourceId`: a resource ID; `.tenantId`: a UUID.
+- `properties.networkAcls.virtualNetworkRules[*].id`: a subnet resource ID. `properties.networkAcls.resourceAccessRules[*].resourceId`: a resource ID; `.tenantId`: warns unless it is a UUID, as Azure accepts any value.
 - `properties.encryption.identity.userAssignedIdentity`: a user-assigned identity resource ID. `properties.encryption.keyvaultproperties.keyvaulturi`: an `https` URL.
-- `properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainGuid`: a UUID.
+- `properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainGuid`: warns unless it is a UUID, as Azure accepts any value.
 - `kind`, `sku.name`, `properties.allowedCopyScope`, `properties.dnsEndpointType`, `properties.minimumTlsVersion`, `properties.publicNetworkAccess`, `properties.routingPreference.routingChoice`, `properties.sasPolicy.expirationAction`, the queue and table `keyType`, `properties.immutableStorageWithVersioning.immutabilityPolicy.state`, and `properties.azureFilesIdentityBasedAuthentication.defaultSharePermission` and `.directoryServiceOptions`: warns on a value the API version does not define, for example `StandardV2_LRS` as `sku.name` with an API version that predates it. `properties.networkAcls.bypass`: warns on items of the comma-separated list the API version does not define.
 
 Plan-time checks:
@@ -256,7 +256,7 @@ Plan-time checks:
 - `properties.accessTier` requires `kind` `BlobStorage`, `FileStorage` or `StorageV2`.
 - `properties.isHnsEnabled = true` requires `kind` `BlobStorage`, `BlockBlobStorage` or `StorageV2`.
 - `properties.isNfsV3Enabled = true` requires `isHnsEnabled = true`, and a `Standard` `StorageV2` or `Premium` `BlockBlobStorage` account.
-- `properties.enableExtendedGroups = true` requires `isNfsV3Enabled = true` and `supportsHttpsTrafficOnly = false`.
+- `properties.enableExtendedGroups = true` requires `isNfsV3Enabled = true`. Warning: it is also expected with `supportsHttpsTrafficOnly = false`, as NFSv3 needs secure transfer disabled, but Azure accepts it without.
 - `properties.largeFileSharesState = Enabled` requires `kind` `FileStorage` or `StorageV2`.
 - `properties.encryption.requireInfrastructureEncryption = true` requires a `StorageV2` account, or a `Premium` `BlockBlobStorage` or `FileStorage` account.
 - `properties.encryption.services.queue.keyType` and `.table.keyType` cannot be `Account` when `kind` is `Storage`.
@@ -265,7 +265,7 @@ Plan-time checks:
 - `properties.azureFilesIdentityBasedAuthentication.directoryServiceOptions = AD` requires `activeDirectoryProperties` `domainName`, `domainGuid`, `azureStorageSid`, `domainSid`, `forestName` and `netBiosDomainName`.
 - `properties.immutableStorageWithVersioning.immutabilityPolicy.state` must start as `Disabled` or `Unlocked`, and only `Unlocked` can change to `Locked`.
 - Changing `kind` to the retired `Storage` or `BlobStorage` kinds is rejected.
-- `properties.minimumTlsVersion` `TLS1_0` and `TLS1_1` are rejected for new configurations, with a warning when an existing account keeps them.
+- Warning: `properties.minimumTlsVersion` `TLS1_0` and `TLS1_1` are retired. Azure still accepts them, and new accounts default to `TLS1_0`.
 - Warning: removing `properties.sasPolicy` from the configuration does not remove the SAS policy from the account.
 
 Replacement:
@@ -277,7 +277,7 @@ Replacement:
 
 Request adjustments:
 
-- An update omits `properties.encryption.requireInfrastructureEncryption`: Azure keeps the account's value, and rejects an update that sends the property, even unchanged, as read-only when the account was created without it. A change of the value replaces the account (see Replacement).
+- An update omits `properties.encryption.requireInfrastructureEncryption` when its value is the same as the account's (`false` when Azure does not report it): Azure keeps the account's value, and rejects an update that sends the property, even unchanged, as read-only when the account was created without it. A change of the value replaces the account (see Replacement); when the replacement does not run, because its `force_new` rule is disabled or `replace` is not an allowed effect, the update sends the change and Azure rejects it as read-only.
 
 Drift:
 
@@ -391,7 +391,7 @@ API versions 2023-05-01 and later, stable only. Enforced through API version 202
 |---|---|---|---|
 | `validate:kind` | diagnostics | `kind` | warns on values the API definition does not list |
 | `validate:properties.allowedCopyScope` | diagnostics | `properties.allowedCopyScope` | warns on values the API definition does not list |
-| `validate:properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainGuid` | diagnostics | `properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainGuid` | is validated |
+| `validate:properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainGuid` | diagnostics | `properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainGuid` | is validated, as a warning |
 | `validate:properties.azureFilesIdentityBasedAuthentication.defaultSharePermission` | diagnostics | `properties.azureFilesIdentityBasedAuthentication.defaultSharePermission` | warns on values the API definition does not list |
 | `validate:properties.azureFilesIdentityBasedAuthentication.directoryServiceOptions` | diagnostics | `properties.azureFilesIdentityBasedAuthentication.directoryServiceOptions` | warns on values the API definition does not list |
 | `validate:properties.dnsEndpointType` | diagnostics | `properties.dnsEndpointType` | warns on values the API definition does not list |
@@ -404,7 +404,7 @@ API versions 2023-05-01 and later, stable only. Enforced through API version 202
 | `validate:properties.networkAcls.bypass` | diagnostics | `properties.networkAcls.bypass` | warns on ","-separated values the API definition does not list |
 | `validate:properties.networkAcls.ipRules[].value` | diagnostics | `properties.networkAcls.ipRules[].value` | is validated |
 | `validate:properties.networkAcls.resourceAccessRules[].resourceId` | diagnostics | `properties.networkAcls.resourceAccessRules[].resourceId` | is validated |
-| `validate:properties.networkAcls.resourceAccessRules[].tenantId` | diagnostics | `properties.networkAcls.resourceAccessRules[].tenantId` | is validated |
+| `validate:properties.networkAcls.resourceAccessRules[].tenantId` | diagnostics | `properties.networkAcls.resourceAccessRules[].tenantId` | is validated, as a warning |
 | `validate:properties.networkAcls.virtualNetworkRules[].id` | diagnostics | `properties.networkAcls.virtualNetworkRules[].id` | is validated |
 | `validate:properties.publicNetworkAccess` | diagnostics | `properties.publicNetworkAccess` | warns on values the API definition does not list |
 | `validate:properties.routingPreference.routingChoice` | diagnostics | `properties.routingPreference.routingChoice` | warns on values the API definition does not list |
@@ -422,7 +422,7 @@ API versions 2023-05-01 and later, stable only. Enforced through API version 202
 | `requirement:properties.isNfsV3Enabled:hns` | diagnostics | `properties.isNfsV3Enabled` | error: cannot be true unless `properties.isHnsEnabled` is true |
 | `requirement:properties.isNfsV3Enabled:account` | diagnostics | `properties.isNfsV3Enabled` | error: cannot be true for a {sku.name} {kind} account: NFSv3 needs a Standard StorageV2 or a Premium BlockBlobStorage account |
 | `requirement:properties.enableExtendedGroups:nfs` | diagnostics | `properties.enableExtendedGroups` | error: cannot be true unless `properties.isNfsV3Enabled` is true |
-| `requirement:properties.enableExtendedGroups:https` | diagnostics | `properties.enableExtendedGroups` | error: cannot be true unless `properties.supportsHttpsTrafficOnly` is false (it defaults to true) |
+| `requirement:properties.enableExtendedGroups:https` | diagnostics | `properties.enableExtendedGroups` | warning: should not be true unless `properties.supportsHttpsTrafficOnly` is false (it defaults to true): Azure accepts the combination, but NFSv3 needs secure transfer disabled |
 | `requirement:properties.largeFileSharesState` | diagnostics | `properties.largeFileSharesState` | error: cannot be Enabled when `kind` is "{kind}": large file shares are only available for kinds [FileStorage, StorageV2] |
 | `requirement:properties.encryption.requireInfrastructureEncryption` | diagnostics | `properties.encryption.requireInfrastructureEncryption` | error: cannot be true for a {sku.name} {kind} account: infrastructure encryption needs a StorageV2 account, or a Premium BlockBlobStorage or FileStorage account |
 | `requirement:properties.encryption.services.queue.keyType` | diagnostics | `properties.encryption.services.queue.keyType` | error: cannot be Account when `kind` is "Storage" |
@@ -438,9 +438,9 @@ API versions 2023-05-01 and later, stable only. Enforced through API version 202
 | `transition:kind` | replace | `kind` | may change, which requires replacing the resource unless it is an upgrade from Storage or BlobStorage to StorageV2; cannot change from {from} to {to}: Azure has retired the {to} kind and no longer provisions it; cannot change from {from} to {to} in place, so the resource must be replaced |
 | `transition:properties.immutableStorageWithVersioning.immutabilityPolicy.state` | replace | `properties.immutableStorageWithVersioning.immutabilityPolicy.state` | must be Disabled or Unlocked when the policy is first set, got "{to}"; set Unlocked first, then Locked; cannot change from Locked to {to} in place, so the resource must be replaced; cannot change from {from} to Locked: only an Unlocked policy can be locked |
 | `transition:properties.sasPolicy` | diagnostics | `properties.sasPolicy` | is removed from the configuration, but Azure keeps the existing SAS policy: it cannot be removed once set |
-| `retired:properties.minimumTlsVersion` | diagnostics | `properties.minimumTlsVersion` | TLS1_0, TLS1_1 retired: Azure Storage no longer supports TLS 1.0 and 1.1; use TLS1_2 |
+| `retired:properties.minimumTlsVersion` | diagnostics | `properties.minimumTlsVersion` | warning: TLS1_0, TLS1_1 retired: Azure Storage no longer supports TLS 1.0 and 1.1; use TLS1_2 |
 | `sku_change` | replace | `sku.name` | a tier change, or a replication change across the zonal boundary, replaces the account |
-| `omit_on_update:properties.encryption.requireInfrastructureEncryption` | request | `properties.encryption.requireInfrastructureEncryption` | is sent only on create |
+| `omit_on_update:properties.encryption.requireInfrastructureEncryption` | request | `properties.encryption.requireInfrastructureEncryption` | is sent on update only when it differs from the value Azure has |
 | `equivalent:extendedLocation.name` | drift | `extendedLocation.name` | a remote value written differently counts as the configured value |
 | `equivalent:properties.networkAcls.bypass` | drift | `properties.networkAcls.bypass` | a remote value written differently counts as the configured value |
 

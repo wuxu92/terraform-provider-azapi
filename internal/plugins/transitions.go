@@ -255,7 +255,9 @@ func valueState(v any) ValueState {
 	return ValueState{Raw: v, Value: display(v), Set: true}
 }
 
-// Retirement is a value Azure no longer accepts for new configurations.
+// Retirement is a value Azure no longer accepts for new configurations, or,
+// with Severity Warning, one it still accepts but no longer honors or advises
+// against.
 type Retirement struct {
 	Path   string
 	Values []string
@@ -264,6 +266,9 @@ type Retirement struct {
 	Since string
 	// Message explains the retirement, e.g. "use TLS1_2".
 	Message string
+	// Severity Warning reports the value as a warning even when the plan
+	// introduces it, for a value Azure still accepts.
+	Severity Severity
 }
 
 func (r Retirement) validate() error {
@@ -284,8 +289,9 @@ type retirementRule struct {
 }
 
 // check reports a planned retired value on or after Since: an error when the
-// plan introduces it, a warning when Azure already has it. today is the
-// evaluation date; when it is empty, only retirements without Since apply.
+// plan introduces it, a warning when Azure already has it or r.Severity is
+// Warning. today is the evaluation date; when it is empty, only retirements
+// without Since apply.
 func (r retirementRule) check(p *Plugin, d Diff, today string, out *DiffResult) {
 	if r.Since != "" && (today == "" || r.Since > today) {
 		return
@@ -296,7 +302,7 @@ func (r retirementRule) check(p *Plugin, d Diff, today string, out *DiffResult) 
 	}
 	finding := Finding{Rule: "retired:" + r.Path, Path: r.Path, Message: fmt.Sprintf("is %s, which is retired: %s", planned, r.Message)}
 	prior, _ := p.priorSide(d, r.path, r.Path)
-	if s, _ := prior.(string); strings.EqualFold(s, planned) {
+	if s, _ := prior.(string); r.Severity == Warning || strings.EqualFold(s, planned) {
 		finding.Severity = Warning
 	}
 	out.Findings = append(out.Findings, finding)

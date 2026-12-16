@@ -13,6 +13,11 @@ type RequestRule struct {
 	Path     string
 	Evidence string
 	Upstream string
+	// SendChanges, for OmitOnUpdate only, omits the value only when it is the
+	// same as the value Azure has (see Same value; Defaults when Azure does
+	// not report the property). A changed value is sent, so the API decides
+	// on it instead of the update dropping it silently.
+	SendChanges bool
 }
 
 // RequiredValue is a property the API requires in a create request although
@@ -73,10 +78,30 @@ func parentPresent(doc map[string]any, p path) bool {
 
 // PutNeedsRemote reports whether PreparePut would read Put.Remote for an
 // update of body: a PreserveChildren path body omits, a ResendImmutable path
-// whose parent body has but whose value it omits, or an owned ClearOnRemove
-// path body omits. skip reports rule IDs that do not apply; nil skips none.
+// whose parent body has but whose value it omits, an owned ClearOnRemove path
+// body omits, or a SendChanges OmitOnUpdate path body sets. skip reports rule
+// IDs that do not apply; nil skips none.
 func (p *Plugin) PutNeedsRemote(body map[string]any, owned []string, skip func(id string) bool) bool {
+	for _, r := range p.omitOnUpdate {
+		if r.SendChanges && !skipped(skip, r.id) && !absent(body, r.path) {
+			return true
+		}
+	}
 	return len(p.remoteEdits(body, owned, skip)) != 0
+}
+
+// unchanged reports whether v, the value an update sends at r's path, is the
+// same as the value Azure has in remote, or Rules.Defaults when remote lacks
+// it. Without remote it is not known, and v counts as changed.
+func (p *Plugin) unchanged(r requestRule, v any, remote map[string]any) bool {
+	if remote == nil {
+		return false
+	}
+	have := lookupValue(remote, r.path)
+	if have == nil {
+		have = jsonValue(p.Rules.Defaults[r.Path])
+	}
+	return have != nil && p.same(r.Path, v, have)
 }
 
 // remoteEdits returns the update rules that copy or clear values Azure has.
@@ -119,7 +144,8 @@ func skipped(skip func(string) bool, id string) bool {
 
 // PreparePut applies the request rules to put.Body:
 //
-//   - On update, OmitOnUpdate deletes its paths, then with put.Remote
+//   - On update, OmitOnUpdate deletes its paths (a SendChanges path only when
+//     its value is the same as in put.Remote), then with put.Remote
 //     PreserveChildren copies an omitted value from Azure (creating missing
 //     objects and keeping only writable properties), ResendImmutable copies an
 //     omitted value whose parent the request has, and ClearOnRemove sends null
@@ -148,10 +174,20 @@ func (p *Plugin) PreparePut(put *Put, skip func(id string) bool) []Finding {
 		return edits
 	}
 	for _, r := range p.omitOnUpdate {
-		if !skipped(skip, r.id) && lookupValue(put.Body, r.path) != nil {
-			r.path.delete(put.Body)
-			edit(r.id, r.Path, "is sent only on create, so the update omits it")
+		v := lookupValue(put.Body, r.path)
+		if skipped(skip, r.id) || v == nil {
+			continue
 		}
+		if r.SendChanges {
+			if !p.unchanged(r, v, put.Remote) {
+				continue
+			}
+			r.path.delete(put.Body)
+			edit(r.id, r.Path, "is the same as the value Azure has, so the update omits it")
+			continue
+		}
+		r.path.delete(put.Body)
+		edit(r.id, r.Path, "is sent only on create, so the update omits it")
 	}
 	if put.Remote == nil {
 		return edits
@@ -186,9 +222,9 @@ func (p *Plugin) PreparePut(put *Put, skip func(id string) bool) []Finding {
 
 // PlannedEdits returns the request edits PreparePut is expected to make for
 // the planned document, as warning findings for the plan: it cannot see the
-// values Azure has, so it reports the edits that copy or clear them whenever
-// their condition on the planned document holds. owned is as Put.Owned; skip
-// as for PreparePut.
+// values Azure has, so it reports the edits that copy or clear them, and the
+// omission of a SendChanges value, whenever their condition on the planned
+// document holds. owned is as Put.Owned; skip as for PreparePut.
 func (p *Plugin) PlannedEdits(planned map[string]any, update bool, owned []string, skip func(id string) bool) []Finding {
 	var out []Finding
 	add := func(id, raw, message string) {
@@ -207,7 +243,12 @@ func (p *Plugin) PlannedEdits(planned map[string]any, update bool, owned []strin
 		return out
 	}
 	for _, r := range p.omitOnUpdate {
-		if v := lookupValue(planned, r.path); !skipped(skip, r.id) && v != nil && !IsUnknown(v) {
+		v := lookupValue(planned, r.path)
+		switch {
+		case skipped(skip, r.id) || v == nil || IsUnknown(v):
+		case r.SendChanges:
+			add(r.id, r.Path, "is sent on update only when it differs from the value Azure has, so the update request omits it unless it changes")
+		default:
 			add(r.id, r.Path, "is sent only on create, so the update request omits it")
 		}
 	}
