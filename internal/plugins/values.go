@@ -50,6 +50,41 @@ func Delete(doc map[string]any, rawPath string) {
 	}
 }
 
+// WithoutIgnoredPaths returns a copy of planned with the value at each
+// ignore_body_changes path replaced by the value in prior, or removed when
+// prior has none, as azapi_resource plans it: ignored properties never
+// decide a plan-time outcome, whether or not the rest of the body is known.
+func WithoutIgnoredPaths(planned, prior map[string]any, ignored []string) map[string]any {
+	out, _ := copyValue(planned).(map[string]any)
+	for _, raw := range ignored {
+		if v, _ := Value(prior, raw); v != nil {
+			Set(out, raw, copyValue(v))
+		} else {
+			Delete(out, raw)
+		}
+	}
+	return out
+}
+
+// copyValue copies the objects and arrays of a document value.
+func copyValue(v any) any {
+	switch v := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, e := range v {
+			out[k] = copyValue(e)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, e := range v {
+			out[i] = copyValue(e)
+		}
+		return out
+	}
+	return v
+}
+
 func (p path) set(doc map[string]any, v any) {
 	if obj, key, ok := p.parent(doc, true); ok {
 		obj[key] = v

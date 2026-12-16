@@ -571,6 +571,13 @@ func AsWarning(check Check) Check {
 
 type warning struct{ check Check }
 
+// WarningCheck returns the check AsWarning wraps, and whether check is such
+// a wrapper.
+func WarningCheck(check Check) (Check, bool) {
+	w, ok := check.(warning)
+	return w.check, ok
+}
+
 func (w warning) Check(v any) error { return w.check.Check(v) }
 
 // nestsDirectCheck reports whether c combines a KnownValues or AsWarning

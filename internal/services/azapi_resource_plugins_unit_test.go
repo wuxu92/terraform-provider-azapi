@@ -135,25 +135,6 @@ func TestPluginMergeHidden(t *testing.T) {
 	}
 }
 
-func TestPluginWithoutIgnoredPaths(t *testing.T) {
-	planned := map[string]any{"properties": map[string]any{"a": 2.0, "b": "new", "c": true}}
-	prior := map[string]any{"properties": map[string]any{"a": 1.0, "c": true}}
-	got := withoutIgnoredPaths(planned, prior, []string{"properties.a", "properties.b"})
-	want := map[string]any{"properties": map[string]any{"a": 1.0, "c": true}}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("withoutIgnoredPaths = %#v, want %#v", got, want)
-	}
-
-	unknown := map[string]any{"properties": map[string]any{"a": plugins.Unknown, "d": plugins.Unknown}}
-	got = withoutIgnoredPaths(unknown, prior, []string{"properties.a"})
-	if v, _ := plugins.Value(got, "properties.a"); v != 1.0 {
-		t.Errorf("ignored unknown value = %v, want the prior 1", v)
-	}
-	if v, _ := plugins.Value(got, "properties.d"); !plugins.IsUnknown(v) {
-		t.Errorf("value not ignored = %v, want it kept Unknown", v)
-	}
-}
-
 func TestAddPluginFindingsSeverity(t *testing.T) {
 	findings := []plugins.Finding{
 		{Path: "properties.a", Message: "is invalid"},

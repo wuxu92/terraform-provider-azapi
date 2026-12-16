@@ -175,10 +175,36 @@ const (
 // Effects lists every effect a policy can allow, in a fixed order.
 var Effects = []Effect{EffectReplace, EffectRequest, EffectDrift}
 
+// RuleKind is the Rules field a rule is declared in. A rule's ID is its kind,
+// a colon and its path, e.g. "force_new:properties.isHnsEnabled", unless the
+// declaration names it: a CustomizeDiff rule, or a Requirement with an ID.
+// The Unsupported rule's ID is its kind.
+type RuleKind string
+
+const (
+	KindUnsupported      RuleKind = "unsupported"
+	KindValidate         RuleKind = "validate"
+	KindDeprecated       RuleKind = "deprecated"
+	KindForceNew         RuleKind = "force_new"
+	KindRequirement      RuleKind = "requirement"
+	KindTransition       RuleKind = "transition"
+	KindRetired          RuleKind = "retired"
+	KindCustomizeDiff    RuleKind = "customize_diff"
+	KindPreserveChildren RuleKind = "preserve_children"
+	KindResendImmutable  RuleKind = "resend_immutable"
+	KindOmitOnUpdate     RuleKind = "omit_on_update"
+	KindClearOnRemove    RuleKind = "clear_on_remove"
+	KindRequiredOnCreate RuleKind = "required_on_create"
+	KindEquivalent       RuleKind = "equivalent"
+	KindListKeys         RuleKind = "list_keys"
+)
+
 // RuleInfo describes one rule of a plugin: its ID, which findings carry and
-// Policy.Disabled lists, its effect, the path it is about and a summary.
+// Policy.Disabled lists, the Rules field it is declared in, its effect, the
+// path it is about and a summary.
 type RuleInfo struct {
 	ID      string
+	Kind    RuleKind
 	Effect  Effect
 	Path    string
 	Summary string
@@ -248,7 +274,7 @@ func (p *Plugin) compile() error {
 	p.refs = nil
 	p.infos = nil
 	ids := map[string]bool{}
-	info := func(id string, effect Effect, at, summary string) error {
+	info := func(id string, kind RuleKind, effect Effect, at, summary string) error {
 		if id == "" || strings.ContainsAny(id, " \t\n") {
 			return fmt.Errorf("rule ID %q is empty or has spaces", id)
 		}
@@ -256,7 +282,7 @@ func (p *Plugin) compile() error {
 			return fmt.Errorf("rule ID %q is used by more than one rule; set an ID to tell them apart", id)
 		}
 		ids[id] = true
-		p.infos = append(p.infos, RuleInfo{ID: id, Effect: effect, Path: at, Summary: summary})
+		p.infos = append(p.infos, RuleInfo{ID: id, Kind: kind, Effect: effect, Path: at, Summary: summary})
 		return nil
 	}
 	// ref parses a path a rule reads and records it for the resolve gate.
@@ -293,7 +319,7 @@ func (p *Plugin) compile() error {
 	}
 
 	if r.Unsupported != "" {
-		if err := info("unsupported", EffectDiagnostics, "type", r.Unsupported); err != nil {
+		if err := info(string(KindUnsupported), KindUnsupported, EffectDiagnostics, "type", r.Unsupported); err != nil {
 			return err
 		}
 	}
@@ -307,7 +333,7 @@ func (p *Plugin) compile() error {
 		if err != nil {
 			return err
 		}
-		rule := validateRule{id: "validate:" + raw, raw: raw, path: parsed}
+		rule := validateRule{id: string(KindValidate) + ":" + raw, raw: raw, path: parsed}
 		for _, check := range checks {
 			if nestsDirectCheck(check) {
 				return fmt.Errorf("validate path %q: KnownValues and AsWarning must be direct checks, not inside All, Any or AsWarning", raw)
@@ -329,7 +355,7 @@ func (p *Plugin) compile() error {
 			}
 			rule.checks = append(rule.checks, sc)
 		}
-		if err := info(rule.id, EffectDiagnostics, raw, describeChecks(checks)); err != nil {
+		if err := info(rule.id, KindValidate, EffectDiagnostics, raw, describeChecks(checks)); err != nil {
 			return err
 		}
 		p.validate = append(p.validate, rule)
@@ -342,8 +368,8 @@ func (p *Plugin) compile() error {
 		if err != nil {
 			return err
 		}
-		id := "deprecated:" + raw
-		if err := info(id, EffectDiagnostics, raw, r.Deprecated[raw]); err != nil {
+		id := string(KindDeprecated) + ":" + raw
+		if err := info(id, KindDeprecated, EffectDiagnostics, raw, r.Deprecated[raw]); err != nil {
 			return err
 		}
 		p.validate = append(p.validate, validateRule{id: id, raw: raw, path: parsed,
@@ -363,7 +389,7 @@ func (p *Plugin) compile() error {
 		if err != nil {
 			return err
 		}
-		if err := info("force_new:"+raw, EffectReplace, raw, "cannot be changed in place, so a change replaces the resource"); err != nil {
+		if err := info(string(KindForceNew)+":"+raw, KindForceNew, EffectReplace, raw, "cannot be changed in place, so a change replaces the resource"); err != nil {
 			return err
 		}
 		p.forceNew = append(p.forceNew, parsed)
@@ -377,7 +403,7 @@ func (p *Plugin) compile() error {
 		if req.Severity == Warning {
 			severity = "warning"
 		}
-		if err := info(req.ruleID(), EffectDiagnostics, req.Path, severity+": "+req.Message); err != nil {
+		if err := info(req.ruleID(), KindRequirement, EffectDiagnostics, req.Path, severity+": "+req.Message); err != nil {
 			return err
 		}
 		// validate has parsed every path; record them for the resolve gate.
@@ -413,7 +439,7 @@ func (p *Plugin) compile() error {
 				messages = append(messages, t.Message)
 			}
 		}
-		if err := info("transition:"+raw, effect, raw, strings.Join(messages, "; ")); err != nil {
+		if err := info(string(KindTransition)+":"+raw, KindTransition, effect, raw, strings.Join(messages, "; ")); err != nil {
 			return err
 		}
 		p.transitions = append(p.transitions, transitionRule{raw: raw, path: parsed, transitions: transitions})
@@ -435,7 +461,7 @@ func (p *Plugin) compile() error {
 		if ret.Severity == Warning {
 			summary = "warning: " + summary
 		}
-		if err := info("retired:"+ret.Path, EffectDiagnostics, ret.Path, summary); err != nil {
+		if err := info(string(KindRetired)+":"+ret.Path, KindRetired, EffectDiagnostics, ret.Path, summary); err != nil {
 			return err
 		}
 		p.retired = append(p.retired, retirementRule{path: parsed, Retirement: ret})
@@ -449,7 +475,7 @@ func (p *Plugin) compile() error {
 		if c.Replace {
 			effect = EffectReplace
 		}
-		if err := info(c.ID, effect, c.Path, c.Summary); err != nil {
+		if err := info(c.ID, KindCustomizeDiff, effect, c.Path, c.Summary); err != nil {
 			return err
 		}
 	}
@@ -459,36 +485,36 @@ func (p *Plugin) compile() error {
 		}
 		keep(raw)
 	}
-	requests := func(kind, summary string, rules []RequestRule) ([]requestRule, error) {
+	requests := func(kind RuleKind, summary string, rules []RequestRule) ([]requestRule, error) {
 		out := make([]requestRule, 0, len(rules))
 		for _, rule := range rules {
 			if rule.Evidence == "" {
 				return nil, fmt.Errorf("%s path %q has no Evidence", kind, rule.Path)
 			}
-			parsed, err := ref(kind, rule.Path, false)
+			parsed, err := ref(string(kind), rule.Path, false)
 			if err != nil {
 				return nil, err
 			}
-			if rule.SendChanges && kind != "omit_on_update" {
+			if rule.SendChanges && kind != KindOmitOnUpdate {
 				return nil, fmt.Errorf("%s path %q: SendChanges is for OmitOnUpdate only", kind, rule.Path)
 			}
-			id := kind + ":" + rule.Path
+			id := string(kind) + ":" + rule.Path
 			ruleSummary := summary
 			if rule.SendChanges {
 				ruleSummary = "is sent on update only when it differs from the value Azure has"
 			}
-			if err := info(id, EffectRequest, rule.Path, ruleSummary); err != nil {
+			if err := info(id, kind, EffectRequest, rule.Path, ruleSummary); err != nil {
 				return nil, err
 			}
-			out = append(out, requestRule{id: id, path: parsed, RequestRule: rule})
+			out = append(out, requestRule{id: id, kind: kind, path: parsed, RequestRule: rule})
 		}
 		return out, nil
 	}
 	var err error
-	if p.preserveChildren, err = requests("preserve_children", "an update that omits it resends the value Azure has", r.PreserveChildren); err != nil {
+	if p.preserveChildren, err = requests(KindPreserveChildren, "an update that omits it resends the value Azure has", r.PreserveChildren); err != nil {
 		return err
 	}
-	if p.resendImmutable, err = requests("resend_immutable", "an update that sends its parent object but omits it resends the value Azure has", r.ResendImmutable); err != nil {
+	if p.resendImmutable, err = requests(KindResendImmutable, "an update that sends its parent object but omits it resends the value Azure has", r.ResendImmutable); err != nil {
 		return err
 	}
 	for _, rule := range r.ResendImmutable {
@@ -496,10 +522,10 @@ func (p *Plugin) compile() error {
 			return fmt.Errorf("resend_immutable path %q is not in ForceNew", rule.Path)
 		}
 	}
-	if p.omitOnUpdate, err = requests("omit_on_update", "is sent only on create", r.OmitOnUpdate); err != nil {
+	if p.omitOnUpdate, err = requests(KindOmitOnUpdate, "is sent only on create", r.OmitOnUpdate); err != nil {
 		return err
 	}
-	if p.clearOnRemove, err = requests("clear_on_remove", "removing it from the configuration sends null to clear it", r.ClearOnRemove); err != nil {
+	if p.clearOnRemove, err = requests(KindClearOnRemove, "removing it from the configuration sends null to clear it", r.ClearOnRemove); err != nil {
 		return err
 	}
 	p.requiredOnCreate = nil
@@ -519,8 +545,8 @@ func (p *Plugin) compile() error {
 		if err != nil {
 			return err
 		}
-		id := "required_on_create:" + rule.Path
-		if err := info(id, EffectRequest, rule.Path, "a create request that omits it sends "+display(jsonValue(rule.Value))); err != nil {
+		id := string(KindRequiredOnCreate) + ":" + rule.Path
+		if err := info(id, KindRequiredOnCreate, EffectRequest, rule.Path, "a create request that omits it sends "+display(jsonValue(rule.Value))); err != nil {
 			return err
 		}
 		p.requiredOnCreate = append(p.requiredOnCreate, requiredRule{id: id, path: parsed, RequiredValue: rule})
@@ -538,8 +564,8 @@ func (p *Plugin) compile() error {
 		if err != nil {
 			return err
 		}
-		id := "equivalent:" + raw
-		if err := info(id, EffectDrift, raw, "a remote value written differently counts as the configured value"); err != nil {
+		id := string(KindEquivalent) + ":" + raw
+		if err := info(id, KindEquivalent, EffectDrift, raw, "a remote value written differently counts as the configured value"); err != nil {
 			return err
 		}
 		p.equivalent[key] = equivalentRule{id: id, fn: r.Equivalent[raw]}
@@ -560,8 +586,8 @@ func (p *Plugin) compile() error {
 		if err != nil {
 			return err
 		}
-		id := "list_keys:" + raw
-		if err := info(id, EffectDrift, raw, "items match by "+r.ListKeys[raw]); err != nil {
+		id := string(KindListKeys) + ":" + raw
+		if err := info(id, KindListKeys, EffectDrift, raw, "items match by "+r.ListKeys[raw]); err != nil {
 			return err
 		}
 		p.listKeys[key] = r.ListKeys[raw]

@@ -52,6 +52,7 @@ type Put struct {
 
 type requestRule struct {
 	id   string
+	kind RuleKind
 	path path
 	RequestRule
 }
@@ -65,6 +66,12 @@ type requiredRule struct {
 // absent reports whether doc lacks a value at p (absent or null).
 func absent(doc map[string]any, p path) bool {
 	return lookupValue(doc, p) == nil
+}
+
+// explicitNull reports whether doc has null at p.
+func explicitNull(doc map[string]any, p path) bool {
+	v, ok := p.lookup(doc)
+	return ok && v == nil
 }
 
 // parentPresent reports whether doc has the object that holds p's last segment.
@@ -144,8 +151,8 @@ func skipped(skip func(string) bool, id string) bool {
 
 // PreparePut applies the request rules to put.Body:
 //
-//   - On update, OmitOnUpdate deletes its paths (a SendChanges path only when
-//     its value is the same as in put.Remote), then with put.Remote
+//   - On update, OmitOnUpdate deletes its paths: an explicit null always, and
+//     a SendChanges value only when it is the same as in put.Remote. Then with put.Remote
 //     PreserveChildren copies an omitted value from Azure (creating missing
 //     objects and keeping only writable properties), ResendImmutable copies an
 //     omitted value whose parent the request has, and ClearOnRemove sends null
@@ -175,7 +182,16 @@ func (p *Plugin) PreparePut(put *Put, skip func(id string) bool) []Finding {
 	}
 	for _, r := range p.omitOnUpdate {
 		v := lookupValue(put.Body, r.path)
-		if skipped(skip, r.id) || v == nil {
+		switch {
+		case skipped(skip, r.id):
+			continue
+		case explicitNull(put.Body, r.path):
+			// A null sets nothing, and sending it can be rejected as a
+			// change like any other value: omitting it is always safe.
+			r.path.delete(put.Body)
+			edit(r.id, r.Path, "is null, so the update omits it")
+			continue
+		case v == nil:
 			continue
 		}
 		if r.SendChanges {
@@ -197,11 +213,11 @@ func (p *Plugin) PreparePut(put *Put, skip func(id string) bool) []Finding {
 		if v == nil {
 			continue
 		}
-		switch {
-		case slices.ContainsFunc(p.clearOnRemove, func(c requestRule) bool { return c.id == r.id }):
+		switch r.kind {
+		case KindClearOnRemove:
 			r.path.set(put.Body, nil)
 			edit(r.id, r.Path, "was removed from the configuration, so the update sends null to clear it")
-		case slices.ContainsFunc(p.preserveChildren, func(c requestRule) bool { return c.id == r.id }):
+		case KindPreserveChildren:
 			if put.Writable != nil {
 				doc := map[string]any{}
 				r.path.set(doc, v)
@@ -245,7 +261,10 @@ func (p *Plugin) PlannedEdits(planned map[string]any, update bool, owned []strin
 	for _, r := range p.omitOnUpdate {
 		v := lookupValue(planned, r.path)
 		switch {
-		case skipped(skip, r.id) || v == nil || IsUnknown(v):
+		case skipped(skip, r.id):
+		case explicitNull(planned, r.path):
+			add(r.id, r.Path, "is null, so the update request omits it")
+		case v == nil || IsUnknown(v):
 		case r.SendChanges:
 			add(r.id, r.Path, "is sent on update only when it differs from the value Azure has, so the update request omits it unless it changes")
 		default:
@@ -253,10 +272,10 @@ func (p *Plugin) PlannedEdits(planned map[string]any, update bool, owned []strin
 		}
 	}
 	for _, r := range p.remoteEdits(planned, owned, skip) {
-		switch {
-		case slices.ContainsFunc(p.clearOnRemove, func(c requestRule) bool { return c.id == r.id }):
+		switch r.kind {
+		case KindClearOnRemove:
 			add(r.id, r.Path, "was removed from the configuration, so the update request sends null to clear the value Azure has")
-		case slices.ContainsFunc(p.preserveChildren, func(c requestRule) bool { return c.id == r.id }):
+		case KindPreserveChildren:
 			add(r.id, r.Path, "is omitted, so the update request resends the value Azure has, keeping it")
 		default:
 			add(r.id, r.Path, "is omitted, so the update request resends the value Azure has, which the API requires")

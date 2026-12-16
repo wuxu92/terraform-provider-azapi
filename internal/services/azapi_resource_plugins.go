@@ -182,20 +182,6 @@ func pluginObject(attributes map[string]attr.Value) map[string]any {
 	return out
 }
 
-// withoutIgnoredPaths returns planned with the value at each ignore_body_changes
-// path replaced by the prior value, so ignored properties never decide a
-// plan-time outcome, whether or not the rest of the body is known.
-func withoutIgnoredPaths(planned, prior map[string]any, ignored []string) map[string]any {
-	for _, p := range ignored {
-		if v, _ := plugins.Value(prior, p); v != nil {
-			plugins.Set(planned, p, v)
-		} else {
-			plugins.Delete(planned, p)
-		}
-	}
-	return planned
-}
-
 // pluginPlanDiff applies the plan-time rules of a to the planned resource.
 // Replacements and request edits are reported only when a request will be
 // sent: on create, or on an update whose body or type changes. So changing
@@ -212,7 +198,7 @@ func pluginPlanDiff(ctx context.Context, diags *diag.Diagnostics, requiresReplac
 	var owned []string
 	if state != nil {
 		d.Prior, _ = pluginDocument(state, state.Body, types.DynamicNull())
-		d.Planned = withoutIgnoredPaths(d.Planned, d.Prior, ignored)
+		d.Planned = plugins.WithoutIgnoredPaths(d.Planned, d.Prior, ignored)
 		remote, ds := pluginRemote(ctx, private, a.Plugin())
 		owned, _ = pluginOwned(ctx, private)
 		if diags.Append(ds...); diags.HasError() {

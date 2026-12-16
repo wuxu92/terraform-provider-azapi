@@ -830,6 +830,47 @@ func TestPutNeedsRemote(t *testing.T) {
 	}
 }
 
+// TestRuleInfoKinds checks that every rule reports the Rules field it is
+// declared in, and that its ID starts with that kind unless the declaration
+// names the rule.
+func TestRuleInfoKinds(t *testing.T) {
+	p := testPlugin(t, plugins.Rules{
+		Unsupported:      "u",
+		Validate:         map[string][]plugins.Check{"properties.v": {plugins.StringLength(1, 2)}},
+		Deprecated:       map[string]string{"properties.d": "m"},
+		ForceNew:         []string{"properties.f"},
+		Requirements:     []plugins.Requirement{{Path: "properties.r", When: plugins.Present("properties.r"), Then: plugins.Present("properties.v"), Message: "m"}},
+		Transitions:      map[string][]plugins.Transition{"properties.t": plugins.Immutable("m")},
+		Retired:          []plugins.Retirement{{Path: "properties.o", Values: []string{"x"}, Message: "m"}},
+		CustomizeDiff:    []plugins.CustomRule{{ID: "custom", Path: "properties.c", Summary: "s", Check: func(plugins.Diff) plugins.DiffResult { return plugins.DiffResult{} }}},
+		PreserveChildren: []plugins.RequestRule{{Path: "properties.p", Evidence: "e"}},
+		ResendImmutable:  []plugins.RequestRule{{Path: "properties.f", Evidence: "e"}},
+		OmitOnUpdate:     []plugins.RequestRule{{Path: "properties.n", Evidence: "e"}},
+		ClearOnRemove:    []plugins.RequestRule{{Path: "properties.l", Evidence: "e"}},
+		RequiredOnCreate: []plugins.RequiredValue{{Path: "properties.i", Value: "x", Evidence: "e", Upstream: "u"}},
+		Equivalent:       map[string]plugins.Equivalence{"properties.e": plugins.Location},
+		ListKeys:         map[string]string{"properties.k": "name"},
+	})
+	kinds := map[plugins.RuleKind]bool{}
+	for _, info := range p.RuleInfos() {
+		kinds[info.Kind] = true
+		switch info.Kind {
+		case plugins.KindCustomizeDiff:
+		case plugins.KindUnsupported:
+			if info.ID != string(info.Kind) {
+				t.Errorf("rule %s has kind %s", info.ID, info.Kind)
+			}
+		default:
+			if !strings.HasPrefix(info.ID, string(info.Kind)+":") {
+				t.Errorf("rule %s has kind %s", info.ID, info.Kind)
+			}
+		}
+	}
+	if len(kinds) != 15 {
+		t.Errorf("the rules have %d kinds, want 15: %v", len(kinds), kinds)
+	}
+}
+
 // TestOmitOnUpdateSendChanges checks that a SendChanges rule omits only a
 // value that is the same as Azure's, Defaults included, and sends a change.
 func TestOmitOnUpdateSendChanges(t *testing.T) {
@@ -868,6 +909,51 @@ func TestOmitOnUpdateSendChanges(t *testing.T) {
 		if after := lookupInfra(c.body); (c.omitted && after != nil) || (!c.omitted && after != sent) {
 			t.Errorf("%s: infra after PreparePut = %v, sent %v, want omitted %v", c.name, after, sent, c.omitted)
 		}
+	}
+}
+
+// TestOmitOnUpdateNull checks that an update omits an explicit null of an
+// OmitOnUpdate path, with or without SendChanges, and reports it.
+func TestOmitOnUpdateNull(t *testing.T) {
+	for _, sendChanges := range []bool{false, true} {
+		p := testPlugin(t, plugins.Rules{
+			Defaults:     map[string]any{"properties.infra": false},
+			OmitOnUpdate: []plugins.RequestRule{{Path: "properties.infra", Evidence: "e", SendChanges: sendChanges}},
+		})
+		body := props(map[string]any{"infra": nil, "other": 1})
+		if edits := p.PlannedEdits(body, true, nil, nil); len(edits) != 1 || !strings.Contains(edits[0].Message, "is null") {
+			t.Errorf("SendChanges %t: PlannedEdits = %+v, want the null omitted", sendChanges, edits)
+		}
+		edits := p.PreparePut(&plugins.Put{Body: body, Update: true, Remote: props(map[string]any{"infra": true})}, nil)
+		if len(edits) != 1 || edits[0].Rule != "omit_on_update:properties.infra" {
+			t.Errorf("SendChanges %t: PreparePut edits = %+v, want the null omitted", sendChanges, edits)
+		}
+		if want := props(map[string]any{"other": 1}); !reflect.DeepEqual(body, want) {
+			t.Errorf("SendChanges %t: body = %v, want %v", sendChanges, body, want)
+		}
+	}
+}
+
+// TestWithoutIgnoredPaths checks that ignored paths take the prior value, or
+// are removed, in a copy of the planned document.
+func TestWithoutIgnoredPaths(t *testing.T) {
+	planned := map[string]any{"properties": map[string]any{"a": 2.0, "b": "new", "c": true}}
+	prior := map[string]any{"properties": map[string]any{"a": 1.0, "c": true}}
+	got := plugins.WithoutIgnoredPaths(planned, prior, []string{"properties.a", "properties.b"})
+	if want := map[string]any{"properties": map[string]any{"a": 1.0, "c": true}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("WithoutIgnoredPaths = %#v, want %#v", got, want)
+	}
+	if want := map[string]any{"properties": map[string]any{"a": 2.0, "b": "new", "c": true}}; !reflect.DeepEqual(planned, want) {
+		t.Errorf("planned = %#v after WithoutIgnoredPaths, want it unchanged", planned)
+	}
+
+	unknown := map[string]any{"properties": map[string]any{"a": plugins.Unknown, "d": plugins.Unknown}}
+	got = plugins.WithoutIgnoredPaths(unknown, prior, []string{"properties.a"})
+	if v, _ := plugins.Value(got, "properties.a"); v != 1.0 {
+		t.Errorf("ignored unknown value = %v, want the prior 1", v)
+	}
+	if v, _ := plugins.Value(got, "properties.d"); !plugins.IsUnknown(v) {
+		t.Errorf("value not ignored = %v, want it kept Unknown", v)
 	}
 }
 
