@@ -272,12 +272,12 @@ Replacement:
 
 - Changes to `extendedLocation.name`, `properties.isHnsEnabled`, `properties.isNfsV3Enabled`, `properties.dnsEndpointType`, `properties.encryption.requireInfrastructureEncryption`, and the queue and table `keyType`. Adding one of these properties to the configuration replaces the account only when the value differs from the account's. When Azure does not report the property, the account's value is taken to be `Standard` for `dnsEndpointType`, `Service` for the `keyType`s, and `false` for `isHnsEnabled`, `isNfsV3Enabled` and `requireInfrastructureEncryption`.
 - A `kind` change other than `Storage` or `BlobStorage` to `StorageV2`.
-- A `sku.name` tier change (`Standard` / `Premium`), or a replication change across the zonal boundary other than to its migration pair (`LRS`/`ZRS`, `GRS`/`GZRS`, `RAGRS`/`RAGZRS`).
+- A `sku.name` tier change (`Standard` / `Premium`), or a replication change across the zonal boundary (for example `LRS` to `ZRS`, which Azure migrates only through the `startAccountMigration` action).
 - Any change of a `Locked` immutability policy state.
 
 Request adjustments:
 
-- An update that sends `properties.encryption` without `requireInfrastructureEncryption` resends the account's current value, which the API requires.
+- An update omits `properties.encryption.requireInfrastructureEncryption`: Azure keeps the account's value, and rejects an update that sends the property, even unchanged, as read-only when the account was created without it. A change of the value replaces the account (see Replacement).
 
 Drift:
 
@@ -439,8 +439,8 @@ API versions 2023-05-01 and later, stable only. Enforced through API version 202
 | `transition:properties.immutableStorageWithVersioning.immutabilityPolicy.state` | replace | `properties.immutableStorageWithVersioning.immutabilityPolicy.state` | must be Disabled or Unlocked when the policy is first set, got "{to}"; set Unlocked first, then Locked; cannot change from Locked to {to} in place, so the resource must be replaced; cannot change from {from} to Locked: only an Unlocked policy can be locked |
 | `transition:properties.sasPolicy` | diagnostics | `properties.sasPolicy` | is removed from the configuration, but Azure keeps the existing SAS policy: it cannot be removed once set |
 | `retired:properties.minimumTlsVersion` | diagnostics | `properties.minimumTlsVersion` | TLS1_0, TLS1_1 retired: Azure Storage no longer supports TLS 1.0 and 1.1; use TLS1_2 |
-| `sku_change` | replace | `sku.name` | a tier change, or a replication change across the zonal boundary other than to its migration pair, replaces the account |
-| `resend_immutable:properties.encryption.requireInfrastructureEncryption` | request | `properties.encryption.requireInfrastructureEncryption` | an update that sends its parent object but omits it resends the value Azure has |
+| `sku_change` | replace | `sku.name` | a tier change, or a replication change across the zonal boundary, replaces the account |
+| `omit_on_update:properties.encryption.requireInfrastructureEncryption` | request | `properties.encryption.requireInfrastructureEncryption` | is sent only on create |
 | `equivalent:extendedLocation.name` | drift | `extendedLocation.name` | a remote value written differently counts as the configured value |
 | `equivalent:properties.networkAcls.bypass` | drift | `properties.networkAcls.bypass` | a remote value written differently counts as the configured value |
 

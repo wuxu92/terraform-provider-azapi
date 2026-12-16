@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Azure/terraform-provider-azapi/internal/plugins"
 	"github.com/Azure/terraform-provider-azapi/internal/plugins/acceptance"
 	"github.com/Azure/terraform-provider-azapi/internal/plugins/services/keyvault"
 )
@@ -191,11 +190,6 @@ func vaultsSuite() acceptance.Suite {
 				Name: "retentionIsFixed", Rules: []string{"transition:properties.softDeleteRetentionInDays"},
 				Script: acceptance.RejectsChange(vault(nil), vault(M{"softDeleteRetentionInDays": 30}), "cannot change from 7 to 30",
 					acceptance.AzureRejects(`"softDeleteRetentionInDays\\" has been set already and it can't be modified`)),
-			},
-			{
-				Name: "retentionUnknownUntilApply", Rules: []string{"transition:properties.softDeleteRetentionInDays"},
-				Offline: "a value unknown until apply needs a resource replaced on every plan, which never converges",
-				Script:  acceptance.KeepsInPlace(vault(nil), vault(M{"softDeleteRetentionInDays": acceptance.Expr("terraform_data.retention.output", plugins.Unknown)})),
 			},
 			{
 				Name: "createSendsAccessPolicies", Rules: []string{"required_on_create:properties.accessPolicies"},

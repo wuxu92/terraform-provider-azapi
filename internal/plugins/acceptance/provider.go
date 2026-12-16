@@ -18,6 +18,9 @@ const (
 	summaryWarning  = "Configuration warning"
 	summaryReplace  = "Resource replacement planned"
 	summaryAdjusted = "Request adjusted by resource plugin"
+	// summaryUnverified reports an Error finding of a plugin that is not
+	// verified for the resource's API version, as a warning.
+	summaryUnverified = "Configuration may be rejected by Azure"
 )
 
 type diagnostic struct {
@@ -67,7 +70,10 @@ func ruleMarker(id string) string {
 // expectation is a diagnostic a step must, or must not, report.
 type expectation struct {
 	summary string
-	rules   []string
+	// rules are the rules one of which the diagnostic must name; empty
+	// matches a diagnostic of no rule, e.g. the warning that names effects
+	// that do not run.
+	rules []string
 	// fragment must appear in the detail line of the finding.
 	fragment string
 	// absent requires that no diagnostic names any of rules.
@@ -90,6 +96,9 @@ func (e expectation) check(diags []diagnostic) error {
 			continue
 		}
 		for _, line := range strings.Split(d.detail, "\n") {
+			if len(e.rules) == 0 && strings.Contains(line, e.fragment) {
+				return nil
+			}
 			for _, id := range e.rules {
 				if strings.Contains(line, ruleMarker(id)) && strings.Contains(line, e.fragment) {
 					return nil

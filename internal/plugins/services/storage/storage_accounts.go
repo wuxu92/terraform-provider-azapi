@@ -187,13 +187,14 @@ func StorageAccounts() plugins.Plugin {
 			CustomizeDiff: []plugins.CustomRule{{
 				ID:      "sku_change",
 				Path:    accountSkuNamePath,
-				Summary: "a tier change, or a replication change across the zonal boundary other than to its migration pair, replaces the account",
+				Summary: "a tier change, or a replication change across the zonal boundary, replaces the account",
 				Replace: true,
 				Check:   checkAccountSkuChange,
 			}},
-			ResendImmutable: []plugins.RequestRule{{
-				Path:     "properties.encryption.requireInfrastructureEncryption",
-				Evidence: "seen live with API version 2025-06-01: the API rejects an update of properties.encryption that omits it",
+			OmitOnUpdate: []plugins.RequestRule{{
+				Path: "properties.encryption.requireInfrastructureEncryption",
+				Evidence: "seen live with API version 2025-06-01: an update that sends the property is rejected as read-only " +
+					"(AccountPropertyCannotBeUpdated) when the account was created without it, and an update that omits it keeps Azure's value",
 			}},
 			Equivalent: map[string]plugins.Equivalence{
 				"properties.networkAcls.bypass": plugins.CSVSetIgnoreCase(","),
@@ -205,14 +206,11 @@ func StorageAccounts() plugins.Plugin {
 
 const accountSkuNamePath = "sku.name"
 
-// accountZonalMigrationPairs are the zonal changes Azure migrates in place.
-var accountZonalMigrationPairs = map[string]string{
-	"LRS": "ZRS", "GRS": "GZRS", "RAGRS": "RAGZRS",
-	"ZRS": "LRS", "GZRS": "GRS", "RAGZRS": "RAGRS",
-}
-
 // checkAccountSkuChange replaces the account when the tier changes, or when the
-// replication crosses the zonal boundary other than to its migration pair.
+// replication crosses the zonal boundary. Azure rejects a zonal change in an
+// update (seen live with API version 2025-06-01: LRS to ZRS is rejected with
+// InvalidValuesForRequestParameters); it migrates one only through the
+// customer-initiated migration action.
 func checkAccountSkuChange(d plugins.Diff) plugins.DiffResult {
 	replace := func(format string, args ...any) plugins.DiffResult {
 		return plugins.DiffResult{Replace: []plugins.Finding{plugins.Findingf(accountSkuNamePath, format, args...)}}
@@ -233,9 +231,9 @@ func checkAccountSkuChange(d plugins.Diff) plugins.DiffResult {
 	}
 	from, to := strings.ToUpper(priorReplication), strings.ToUpper(replication)
 	isZonal := func(r string) bool { return strings.Contains(r, "ZRS") }
-	if pair, known := accountZonalMigrationPairs[from]; known && from != to && isZonal(from) != isZonal(to) && pair != to {
-		return replace("cannot change the replication from %s to %s in place (only %s is migrated in place), so the resource must be replaced",
-			priorReplication, replication, pair)
+	if isZonal(from) != isZonal(to) {
+		return replace("cannot change the replication from %s to %s in place (Azure migrates it only through the startAccountMigration action), so the resource must be replaced",
+			priorReplication, replication)
 	}
 	return plugins.DiffResult{}
 }

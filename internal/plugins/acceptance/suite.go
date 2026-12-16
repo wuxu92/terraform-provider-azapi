@@ -6,9 +6,16 @@
 //     on-half shows the plugin's effect; the off-half disables the case's rules
 //     with disabled_rules and shows the Azure behavior the rule exists for.
 //   - RequireCoverage, an offline test, requires a case for every rule of every
-//     enforced plugin, evaluates each case's documents with the plugin's rules
-//     on and off, and removes the plugin's checks, transitions, retired values
-//     and defaults one at a time to require a case that notices each.
+//     enforced plugin, replays each case against the plugin engine with the
+//     rules on and off, and removes the plugin's rules and their parts one at
+//     a time to require a case that notices each removal.
+//
+// The offline replay drives the plugin engine (plugins.Activate, Validate,
+// PlanDiff, PlannedEdits, PreparePut) and the embedded schema the way
+// azapi_resource does, from the same case declarations the live run uses.
+// It does not mock HTTP or run the resource lifecycle: it is the cheap gate
+// that keeps cases and rules in step on every go test, while Run is the
+// evidence that the rules match Azure.
 //
 // Service tests must be external test packages (package <service>_test): this
 // package imports the provider, which imports every service package.
@@ -22,8 +29,10 @@ import (
 	"github.com/Azure/terraform-provider-azapi/internal/plugins"
 )
 
-// M is an ARM document or a part of one, in its encoding/json shape. Values
-// may be Ref; Go integers are JSON numbers.
+// M is an ARM document or a part of one, in its encoding/json shape: the
+// short name keeps the nested bodies of case tables readable. Values may be
+// Ref, plugins.Unknown in offline cases, or Go slices and integers, which
+// stand for JSON arrays and numbers.
 type M = map[string]any
 
 // Ref is a value the live configuration computes, e.g. the tenant ID of the
@@ -90,13 +99,12 @@ type Fixture struct {
 // Suite holds the cases for the plugin of one ARM type.
 type Suite struct {
 	// Plugin is the declaration the cases exercise, e.g. keyvault.Vaults().
-	Plugin plugins.Plugin
-	// APIVersion is the version the cases use unless they set Version; the
-	// default is the plugin's VerifiedThrough.
-	APIVersion string
-	Fixture    Fixture
-	// Gating is a body with a diagnostics error, for the generated case that
-	// checks how the provider policy and resource_plugin gate the plugin.
+	// The cases use its VerifiedThrough API version unless they set Version.
+	Plugin  plugins.Plugin
+	Fixture Fixture
+	// Gating is a body with a diagnostics error, for the generated gating
+	// cases that check how the provider policy, resource_plugin, the API
+	// version and ignore_body_changes gate the plugin.
 	Gating M
 	Cases  []Case
 }
@@ -108,19 +116,70 @@ type Case struct {
 	// Rules are the IDs of the rules the case exercises. The off-half
 	// disables them.
 	Rules []string
-	// Version overrides Suite.APIVersion, for rules of a Versioned set.
+	// Version overrides the plugin's VerifiedThrough, for rules of a
+	// Versioned set whose versions end before it.
 	Version string
 	// ResourceName overrides the fixture's resource name, for rules on the
 	// name; "{rand}" is replaced by the test's random string.
 	ResourceName string
 	// Expensive marks a case that only runs with ARM_PLUGIN_ACC_EXPENSIVE=1.
 	Expensive bool
-	// Offline, when set, says why Azure cannot produce the case: it is
-	// evaluated offline only.
-	Offline string
+	// Offline, when set, says why no live configuration reaches the rule
+	// branch the case is for: the case is replayed offline only, and must be
+	// the only case that notices the removal of some part of the rules.
+	Offline Offline
 	// Template returns HCL for more resources only this case refers to.
 	Template func(Data) string
 	Script   Script
+}
+
+// Offline is why a case is replayed offline only. The set is closed: a case
+// may be offline only for one of these reasons, and RequireCoverage rejects
+// any other value.
+type Offline int
+
+const (
+	// OnlineCase is the zero value: the case runs live.
+	OnlineCase Offline = iota
+	// OfflineRetired: Azure no longer creates the resources the rule branch
+	// is about, e.g. retired account kinds, so no live case can reach it.
+	OfflineRetired
+	// OfflineRegistration: the branch needs a subscription feature
+	// registration or allow list that test subscriptions do not have, e.g.
+	// Azure Extended Zones.
+	OfflineRegistration
+	// OfflineUnknownUntilApply: the branch is for a planned value Terraform
+	// knows only after apply. A live case would need a value computed by a
+	// resource the same apply creates, so its plan never settles.
+	OfflineUnknownUntilApply
+	// OfflineIrreversible: reaching the branch leaves a resource that cannot
+	// be deleted, e.g. a locked immutability policy.
+	OfflineIrreversible
+	// OfflineUnreachable: a defensive branch for a prior state no
+	// configuration produces, e.g. a required property missing from the
+	// state, or a value the plugin already rejects on create.
+	OfflineUnreachable
+	offlineReasons
+)
+
+var offlineNames = [...]string{
+	OnlineCase:               "online",
+	OfflineRetired:           "Azure no longer creates the resources the branch is about",
+	OfflineRegistration:      "the branch needs a subscription registration test subscriptions lack",
+	OfflineUnknownUntilApply: "the branch is for a value known only after apply",
+	OfflineIrreversible:      "reaching the branch leaves a resource that cannot be deleted",
+	OfflineUnreachable:       "the branch is for a prior state no configuration produces",
+}
+
+func (o Offline) String() string {
+	if o < 0 || o >= offlineReasons {
+		return fmt.Sprintf("Offline(%d)", int(o))
+	}
+	return offlineNames[o]
+}
+
+func (o Offline) valid() bool {
+	return o >= 0 && o < offlineReasons
 }
 
 // extra is the HCL a case adds to the fixture's: its template and the
@@ -138,16 +197,16 @@ func (s Suite) armType() string {
 }
 
 func (s Suite) version(c Case) string {
-	switch {
-	case c.Version != "":
+	if c.Version != "" {
 		return c.Version
-	case s.APIVersion != "":
-		return s.APIVersion
 	}
 	return s.Plugin.VerifiedThrough
 }
 
-// compiled returns the piece of the plugin that applies to version.
+// compiled returns the compiled plugin for version. plugins.NewRegistry
+// compiles a declaration into one plugin per version range its Versioned sets
+// mark out, each with the rules that apply in that range: a compiled plugin
+// is one of these.
 func (s Suite) compiled(version string) (*plugins.Plugin, error) {
 	r, err := plugins.NewRegistry(s.Plugin)
 	if err != nil {
@@ -163,7 +222,7 @@ func (s Suite) compiled(version string) (*plugins.Plugin, error) {
 // tier names the subtest group a case runs in.
 func (c Case) tier() string {
 	switch {
-	case c.Offline != "":
+	case c.Offline != OnlineCase:
 		return "offline"
 	case c.Expensive:
 		return "expensive"

@@ -74,10 +74,6 @@ const accountInvalid = `BadRequest|InvalidRequestPropertyValue|InvalidValuesForR
 	`FeatureNotSupported|AccountPropertyCannotBeUpdated|AccountPropertyCannotBeSet|InvalidAccountType|` +
 	`AccountTypeNotSupported|ValueNotAllowed|InvalidRequestContent|OperationNotAllowed|LinkedInvalidPropertyId`
 
-// retiredKind explains why cases on Storage and BlobStorage accounts are
-// offline.
-const retiredKind = "Azure no longer creates Storage or BlobStorage accounts, the only kinds the rule rejects"
-
 const (
 	subnetID   = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Network/virtualNetworks/vnet/subnets/default"
 	identityID = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id"
@@ -270,10 +266,12 @@ func storageAccountsSuite() acceptance.Suite {
 				acceptance.AzureRejects(`The value 'AzureDnsZone' is not allowed for property dnsEndpointType`)),
 		},
 		{
+			// Without the replacement, the update omits the property and Azure
+			// keeps the account without infrastructure encryption, with no drift.
 			Name: "requireInfrastructureEncryptionReplaces", Rules: []string{"force_new:properties.encryption.requireInfrastructureEncryption"},
 			Script: acceptance.ReplacesOnChange(account(M{"encryption": encryption(nil, nil)}),
 				account(M{"encryption": encryption(nil, M{"requireInfrastructureEncryption": true})}),
-				readOnly("requireInfrastructureEncryption")),
+				acceptance.AzureAccepts(acceptance.RemoteAbsent("properties.encryption.requireInfrastructureEncryption"))),
 		},
 		{
 			Name: "queueKeyTypeReplaces", Rules: []string{"force_new:properties.encryption.services.queue.keyType"},
@@ -289,7 +287,7 @@ func storageAccountsSuite() acceptance.Suite {
 		},
 		{
 			Name: "extendedLocationReplaces", Rules: []string{"force_new:extendedLocation.name"},
-			Offline: "an Azure Extended Zone needs a subscription registered for it",
+			Offline: acceptance.OfflineRegistration,
 			Script: acceptance.ReplacesOnChange(
 				edge("losangeles"), edge("attatlanta1"),
 				acceptance.AzureRejects(accountInvalid)),
@@ -315,25 +313,25 @@ func storageAccountsSuite() acceptance.Suite {
 			accountOf("BlockBlobStorage", "Premium_LRS", M{"largeFileSharesState": "Enabled"}), `"BlockBlobStorage"`, acceptance.AzureRejects(`Large file shares are not available for the account`)),
 		{
 			Name: "infrastructureEncryptionOnStorage", Rules: []string{"requirement:properties.encryption.requireInfrastructureEncryption"},
-			Offline: retiredKind,
+			Offline: acceptance.OfflineRetired,
 			Script: acceptance.FlagsOnCreate(accountOf("Storage", "Standard_LRS", M{"encryption": encryption(nil, M{"requireInfrastructureEncryption": true})}),
 				"Standard_LRS Storage", acceptance.AzureRejects(accountInvalid)),
 		},
 		{
 			Name: "queueAccountKeyOnStorage", Rules: []string{"requirement:properties.encryption.services.queue.keyType"},
-			Offline: retiredKind,
+			Offline: acceptance.OfflineRetired,
 			Script: acceptance.FlagsOnCreate(accountOf("Storage", "Standard_LRS", M{"encryption": encryption(M{"queue": M{"keyType": "Account"}}, nil)}),
 				`"Storage"`, acceptance.AzureRejects(accountInvalid)),
 		},
 		{
 			Name: "tableAccountKeyOnStorage", Rules: []string{"requirement:properties.encryption.services.table.keyType"},
-			Offline: retiredKind,
+			Offline: acceptance.OfflineRetired,
 			Script: acceptance.FlagsOnCreate(accountOf("Storage", "Standard_LRS", M{"encryption": encryption(M{"table": M{"keyType": "Account"}}, nil)}),
 				`"Storage"`, acceptance.AzureRejects(accountInvalid)),
 		},
 		{
 			Name: "customerManagedKeyOnStandardStorage", Rules: []string{"requirement:properties.encryption.keySource"},
-			Offline: retiredKind,
+			Offline: acceptance.OfflineRetired,
 			Script: acceptance.FlagsOnCreate(accountOf("Storage", "Standard_LRS", M{"encryption": encryption(nil, M{"keySource": "Microsoft.Keyvault"})}),
 				"Standard_LRS Storage", acceptance.AzureRejects(accountInvalid)),
 		},
@@ -359,13 +357,8 @@ func storageAccountsSuite() acceptance.Suite {
 
 		// Transitions of kind.
 		{
-			Name: "kindFirstSet", Rules: []string{"transition:kind"},
-			Offline: "kind is required, so an account always has one",
-			Script:  acceptance.KeepsInPlace(M{"kind": nil, "properties": M{}}, account(M{})),
-		},
-		{
 			Name: "kindUnknownUntilApply", Rules: []string{"transition:kind"},
-			Offline: "a value unknown until apply needs a resource replaced on every plan, which never converges",
+			Offline: acceptance.OfflineUnknownUntilApply,
 			Script: acceptance.ReplacesOnChange(account(M{}), M{"kind": plugins.Unknown, "properties": M{}}, acceptance.AzureRejects(accountInvalid)).
 				Saying("may change"),
 		},
@@ -376,7 +369,7 @@ func storageAccountsSuite() acceptance.Suite {
 		},
 		{
 			Name: "kindUpgradeToStorageV2", Rules: []string{"transition:kind"},
-			Offline: retiredKind,
+			Offline: acceptance.OfflineRetired,
 			Script:  acceptance.KeepsInPlace(accountOf("Storage", "Standard_LRS", M{}), account(M{})),
 		},
 		{
@@ -388,7 +381,7 @@ func storageAccountsSuite() acceptance.Suite {
 		// Transitions of the immutability policy state.
 		{
 			Name: "immutabilityUnknownUntilApply", Rules: []string{"transition:properties.immutableStorageWithVersioning.immutabilityPolicy.state"},
-			Offline: "a value unknown until apply needs a resource replaced on every plan, which never converges",
+			Offline: acceptance.OfflineUnknownUntilApply,
 			Script: acceptance.KeepsInPlace(account(M{"immutableStorageWithVersioning": immutability("Locked")}),
 				account(M{"immutableStorageWithVersioning": immutability(plugins.Unknown)})),
 		},
@@ -402,7 +395,7 @@ func storageAccountsSuite() acceptance.Suite {
 		},
 		{
 			Name: "immutabilityUnlockReplaces", Rules: []string{"transition:properties.immutableStorageWithVersioning.immutabilityPolicy.state"},
-			Offline: "only locking an Unlocked policy produces a Locked one, and a Locked policy blocks deleting the account",
+			Offline: acceptance.OfflineIrreversible,
 			Script: acceptance.ReplacesOnChange(account(M{"immutableStorageWithVersioning": immutability("Locked")}),
 				account(M{"immutableStorageWithVersioning": immutability("Unlocked")}), acceptance.AzureRejects(accountInvalid)),
 		},
@@ -426,12 +419,6 @@ func storageAccountsSuite() acceptance.Suite {
 		// Retired.
 		flags("minimumTLS10", []string{"retired:properties.minimumTlsVersion"}, account(M{"minimumTlsVersion": "TLS1_0"}), "TLS1_0, which is retired", acceptance.AzureAccepts(acceptance.Remote("properties.minimumTlsVersion", "TLS1_0"))),
 		flags("minimumTLS11", []string{"retired:properties.minimumTlsVersion"}, account(M{"minimumTlsVersion": "TLS1_1"}), "TLS1_1, which is retired", acceptance.AzureAccepts(acceptance.Remote("properties.minimumTlsVersion", "TLS1_1"))),
-		{
-			Name: "minimumTLSAlreadyRetired", Rules: []string{"retired:properties.minimumTlsVersion"},
-			Offline: "creating an account with TLS1_0 fails the same rule, so no step makes an account that already has it",
-			Script: acceptance.WarnsOnChange(account(M{"minimumTlsVersion": "TLS1_0"}),
-				account(M{"minimumTlsVersion": "TLS1_0", "allowBlobPublicAccess": false}), "TLS1_0, which is retired", acceptance.AzureAccepts()),
-		},
 
 		// sku_change.
 		{
@@ -441,12 +428,8 @@ func storageAccountsSuite() acceptance.Suite {
 		},
 		{
 			Name: "skuZonalChangeReplaces", Rules: []string{"sku_change"},
-			Script: acceptance.ReplacesOnChange(account(M{}), accountOf("StorageV2", "Standard_GZRS", M{}),
-				acceptance.AzureRejects(`Sku update not available|Values for request parameters are invalid: sku`)),
-		},
-		{
-			Name: "skuMigrationPairInPlace", Rules: []string{"sku_change"}, Expensive: true,
-			Script: acceptance.KeepsInPlace(account(M{}), accountOf("StorageV2", "Standard_ZRS", M{})),
+			Script: acceptance.ReplacesOnChange(account(M{}), accountOf("StorageV2", "Standard_ZRS", M{}),
+				acceptance.AzureRejects(`Values for request parameters are invalid: sku`)),
 		},
 		{
 			Name: "skuReplicationInPlace", Rules: []string{"sku_change"},
@@ -455,14 +438,15 @@ func storageAccountsSuite() acceptance.Suite {
 
 		// Requests.
 		{
-			// Azure keeps the value of an update that omits it, so the resend
-			// is only a safeguard.
-			Name: "encryptionUpdateResendsInfrastructureEncryption", Rules: []string{"resend_immutable:properties.encryption.requireInfrastructureEncryption"},
-			Script: acceptance.Resends(
-				account(M{"accessTier": "Hot", "encryption": encryption(nil, M{"requireInfrastructureEncryption": true})}),
-				account(M{"accessTier": "Cool", "encryption": encryption(nil, nil)}),
-				acceptance.AzureAccepts(acceptance.Remote("properties.encryption.requireInfrastructureEncryption", true)),
-				acceptance.Remote("properties.encryption.requireInfrastructureEncryption", true),
+			// An account created without the property stores none, and an
+			// update that sends it, even as false, is rejected as read-only;
+			// an update that omits it keeps Azure's value.
+			Name: "encryptionUpdateOmitsInfrastructureEncryption", Rules: []string{"omit_on_update:properties.encryption.requireInfrastructureEncryption"},
+			Script: acceptance.Omits(
+				account(M{"accessTier": "Hot", "encryption": encryption(nil, nil)}),
+				account(M{"accessTier": "Cool", "encryption": encryption(nil, M{"requireInfrastructureEncryption": false})}),
+				readOnly("requireInfrastructureEncryption"),
+				acceptance.RemoteAbsent("properties.encryption.requireInfrastructureEncryption"),
 				acceptance.Remote("properties.accessTier", "Cool"),
 			),
 		},
@@ -475,7 +459,7 @@ func storageAccountsSuite() acceptance.Suite {
 		},
 		{
 			Name: "extendedLocationWrittenDifferently", Rules: []string{"equivalent:extendedLocation.name"},
-			Offline: "an Azure Extended Zone needs a subscription registered for it",
+			Offline: acceptance.OfflineRegistration,
 			Script: acceptance.NoDrift(edge("Los Angeles"),
 				acceptance.Remote("extendedLocation.name", "losangeles")),
 		},

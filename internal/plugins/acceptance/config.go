@@ -3,7 +3,6 @@ package acceptance
 import (
 	"fmt"
 	"reflect"
-	"sort"
 	"strings"
 
 	"github.com/Azure/terraform-provider-azapi/internal/plugins"
@@ -16,6 +15,9 @@ const resourceAddress = "azapi_resource.test"
 type toggle struct {
 	// pluginsOff leaves resource_plugins disabled in the provider.
 	pluginsOff bool
+	// noEffects leaves the type out of the provider's allowed_effects, so
+	// only the diagnostics rules run.
+	noEffects bool
 	// mode is the resource_plugin attribute; empty omits it (inherit).
 	mode plugins.Mode
 	// disabled lists rule IDs in the provider's disabled_rules.
@@ -23,6 +25,8 @@ type toggle struct {
 	// noSchema sets schema_validation_enabled = false, which also skips the
 	// plugin's Validate rules.
 	noSchema bool
+	// ignore lists the resource's ignore_body_changes paths.
+	ignore []string
 }
 
 // on runs every rule of the plugin.
@@ -44,22 +48,32 @@ func unchecked(ids ...string) toggle {
 }
 
 func (t toggle) String() string {
+	var parts []string
 	switch {
 	case t.pluginsOff:
-		return "plugins disabled"
-	case t.noSchema:
-		return fmt.Sprintf("rules %v and schema validation off", t.disabled)
+		parts = append(parts, "plugins disabled")
 	case len(t.disabled) != 0:
-		return fmt.Sprintf("rules %v off", t.disabled)
+		parts = append(parts, fmt.Sprintf("rules %v off", t.disabled))
+	default:
+		parts = append(parts, fmt.Sprintf("resource_plugin = %q", t.mode))
 	}
-	return fmt.Sprintf("resource_plugin = %q", t.mode)
+	if t.noEffects {
+		parts = append(parts, "no allowed_effects")
+	}
+	if t.noSchema {
+		parts = append(parts, "schema validation off")
+	}
+	if len(t.ignore) != 0 {
+		parts = append(parts, fmt.Sprintf("ignore_body_changes %v", t.ignore))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // policy is the provider policy t configures, for offline evaluation.
 func (t toggle) policy(armType string) plugins.Policy {
-	pol := plugins.Policy{
-		Enabled: !t.pluginsOff,
-		Allowed: map[string][]plugins.Effect{armType: plugins.Effects},
+	pol := plugins.Policy{Enabled: !t.pluginsOff}
+	if !t.noEffects {
+		pol.Allowed = map[string][]plugins.Effect{armType: plugins.Effects}
 	}
 	if len(t.disabled) != 0 {
 		pol.Disabled = map[string][]string{armType: t.disabled}
@@ -74,18 +88,25 @@ func (t toggle) resourceMode() plugins.Mode {
 	return t.mode
 }
 
-// config renders the configuration of one step: the resource named name
-// with body, or without the resource when body is nil, and more HCL.
-func (s Suite) config(d Data, version string, t toggle, body M, name, more string) string {
+// configuration is one step's configuration: the resource named name with
+// body at version, or no resource when body is nil, and more HCL.
+type configuration struct {
+	version string
+	toggle  toggle
+	body    M
+	name    string
+	more    string
+}
+
+// config renders a configuration of the suite's resource.
+func (s Suite) config(d Data, c configuration) string {
 	f := s.Fixture
+	t := c.toggle
 	var b strings.Builder
-	fmt.Fprintf(&b, `provider "azapi" {
-  resource_plugins = {
-    enabled = %t
-    allowed_effects = {
-      %q = ["replace", "request", "drift"]
-    }
-`, !t.pluginsOff, s.armType())
+	fmt.Fprintf(&b, "provider \"azapi\" {\n  resource_plugins = {\n    enabled = %t\n", !t.pluginsOff)
+	if !t.noEffects {
+		fmt.Fprintf(&b, "    allowed_effects = {\n      %q = [\"replace\", \"request\", \"drift\"]\n    }\n", s.armType())
+	}
 	if len(t.disabled) != 0 {
 		fmt.Fprintf(&b, "    disabled_rules = {\n      %q = %s\n    }\n", s.armType(), hcl(toAny(t.disabled), 6))
 	}
@@ -104,10 +125,8 @@ data "azapi_client_config" "current" {}
 		b.WriteString(f.Template(d))
 		b.WriteString("\n")
 	}
-	if more != "" {
-		b.WriteString(more)
-	}
-	if body == nil {
+	b.WriteString(c.more)
+	if c.body == nil {
 		return b.String()
 	}
 	fmt.Fprintf(&b, `
@@ -115,16 +134,19 @@ resource "azapi_resource" "test" {
   type      = %q
   parent_id = %s
   name      = %q
-`, typeValue(s.armType(), version), f.parent(d), name)
+`, typeValue(s.armType(), c.version), f.parent(d), c.name)
 	if f.Location {
 		b.WriteString("  location  = azapi_resource.resourceGroup.location\n")
 	}
-	fmt.Fprintf(&b, "  body      = %s\n", hcl(f.body(d, body), 2))
+	fmt.Fprintf(&b, "  body      = %s\n", hcl(f.body(d, c.body), 2))
 	if t.mode != "" {
 		fmt.Fprintf(&b, "  resource_plugin = %q\n", t.mode)
 	}
 	if t.noSchema {
 		b.WriteString("  schema_validation_enabled = false\n")
+	}
+	if len(t.ignore) != 0 {
+		fmt.Fprintf(&b, "  ignore_body_changes = %s\n", hcl(toAny(t.ignore), 2))
 	}
 	if f.Extra != "" {
 		b.WriteString(f.Extra)
@@ -142,29 +164,53 @@ func toAny[T any](in []T) []any {
 	return out
 }
 
+// visit returns a copy of v, a value of a case body or an ARM document, with
+// each leaf (a value that is neither a map nor a slice) replaced by
+// leaf(value). Slices of any element type become []any.
+func visit(v any, leaf func(any) any) any {
+	switch v := v.(type) {
+	case M:
+		out := make(M, len(v))
+		for k, e := range v {
+			out[k] = visit(e, leaf)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, e := range v {
+			out[i] = visit(e, leaf)
+		}
+		return out
+	case nil, string, bool:
+		return leaf(v)
+	}
+	if rv := reflect.ValueOf(v); rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array {
+		out := make([]any, rv.Len())
+		for i := range out {
+			out[i] = visit(rv.Index(i).Interface(), leaf)
+		}
+		return out
+	}
+	return leaf(v)
+}
+
 // containsRef reports whether v holds a Ref.
 func containsRef(v any) bool {
-	switch v := v.(type) {
-	case Ref:
-		return true
-	case M:
-		for _, e := range v {
-			if containsRef(e) {
-				return true
-			}
-		}
-	case []any:
-		for _, e := range v {
-			if containsRef(e) {
-				return true
-			}
-		}
-	}
-	return false
+	found := false
+	visit(v, func(leaf any) any {
+		_, ok := leaf.(Ref)
+		found = found || ok
+		return leaf
+	})
+	return found
 }
 
 // hcl renders v as an HCL expression indented by indent spaces.
 func hcl(v any, indent int) string {
+	return renderHCL(visit(v, func(leaf any) any { return leaf }), indent)
+}
+
+func renderHCL(v any, indent int) string {
 	pad := strings.Repeat(" ", indent)
 	switch v := v.(type) {
 	case nil:
@@ -179,15 +225,10 @@ func hcl(v any, indent int) string {
 		if len(v) == 0 {
 			return "{}"
 		}
-		keys := make([]string, 0, len(v))
-		for k := range v {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
 		var b strings.Builder
 		b.WriteString("{\n")
-		for _, k := range keys {
-			fmt.Fprintf(&b, "%s  %s = %s\n", pad, quote(k), hcl(v[k], indent+2))
+		for _, k := range sortedKeys(v) {
+			fmt.Fprintf(&b, "%s  %s = %s\n", pad, quote(k), renderHCL(v[k], indent+2))
 		}
 		b.WriteString(pad + "}")
 		return b.String()
@@ -198,19 +239,12 @@ func hcl(v any, indent int) string {
 		var b strings.Builder
 		b.WriteString("[\n")
 		for _, e := range v {
-			fmt.Fprintf(&b, "%s  %s,\n", pad, hcl(e, indent+2))
+			fmt.Fprintf(&b, "%s  %s,\n", pad, renderHCL(e, indent+2))
 		}
 		b.WriteString(pad + "]")
 		return b.String()
 	}
-	rv := reflect.ValueOf(v)
-	switch rv.Kind() {
-	case reflect.Slice, reflect.Array:
-		out := make([]any, rv.Len())
-		for i := range out {
-			out[i] = rv.Index(i).Interface()
-		}
-		return hcl(out, indent)
+	switch reflect.ValueOf(v).Kind() {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
 		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
 		reflect.Float32, reflect.Float64:
@@ -228,43 +262,41 @@ func quote(s string) string {
 // document returns v in its encoding/json shape, with each Ref replaced by
 // its Offline value.
 func document(v any) any {
-	switch v := v.(type) {
-	case nil:
-		return nil
-	case Ref:
-		return document(v.Offline)
-	case M:
-		out := make(M, len(v))
-		for k, e := range v {
-			out[k] = document(e)
+	return visit(v, func(leaf any) any {
+		switch leaf := leaf.(type) {
+		case Ref:
+			return document(leaf.Offline)
+		case nil, string, bool, float64:
+			return leaf
 		}
-		return out
-	case []any:
-		out := make([]any, len(v))
-		for i, e := range v {
-			out[i] = document(e)
+		if plugins.IsUnknown(leaf) || plugins.IsHidden(leaf) {
+			return leaf
 		}
-		return out
-	case string, bool, float64:
-		return v
-	}
-	if plugins.IsUnknown(v) || plugins.IsHidden(v) {
-		return v
-	}
-	rv := reflect.ValueOf(v)
-	switch rv.Kind() {
-	case reflect.Slice, reflect.Array:
-		out := make([]any, rv.Len())
-		for i := range out {
-			out[i] = document(rv.Index(i).Interface())
+		rv := reflect.ValueOf(leaf)
+		switch rv.Kind() {
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			return float64(rv.Int())
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+			return float64(rv.Uint())
+		case reflect.Float32:
+			return rv.Float()
 		}
-		return out
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return float64(rv.Int())
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return float64(rv.Uint())
-	case reflect.Float32:
-		return rv.Float()
-	}
-	panic(fmt.Sprintf("acceptance: unsupported value %T", v))
+		panic(fmt.Sprintf("acceptance: unsupported value %T", leaf))
+	})
+}
+
+// deepCopy copies a JSON-shaped value.
+func deepCopy(v any) any {
+	return visit(v, func(leaf any) any { return leaf })
+}
+
+// withoutUnknown replaces Unknown values, which schema validation skips, by
+// null.
+func withoutUnknown(v any) any {
+	return visit(v, func(leaf any) any {
+		if plugins.IsUnknown(leaf) {
+			return nil
+		}
+		return leaf
+	})
 }

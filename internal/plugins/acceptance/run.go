@@ -1,10 +1,12 @@
 package acceptance
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -30,9 +32,11 @@ const (
 // gatingRule is a rule ID no plugin declares.
 const gatingRule = "acceptance:no-such-rule"
 
-// Run runs the live cases of s against Azure, in parallel subtests grouped by
-// tier: "plan" (cases that create nothing, and the generated gating case),
-// "lifecycle" and "expensive". Offline cases run in RequireCoverage only.
+// Run runs the live cases of s against Azure, in parallel subtests grouped
+// by tier: "gating" (the generated cases that check how the provider policy,
+// resource_plugin, the API version and ignore_body_changes gate the plugin),
+// "plan" (cases that create nothing), "lifecycle" and "expensive". Offline
+// cases run in RequireCoverage only.
 //
 // Run skips unless TF_ACC and ARM_PLUGIN_ACC=1 are set; it needs
 // ARM_TEST_LOCATION and Azure credentials the provider and the
@@ -49,13 +53,13 @@ func Run(t *testing.T, s Suite) {
 	if err != nil {
 		t.Fatalf("building the Azure client: %v", err)
 	}
-	tiers := map[string][]Case{"plan": {s.gatingCase()}}
+	tiers := map[string][]liveCase{"gating": s.gatingCases()}
 	for _, c := range s.Cases {
 		if tier := c.tier(); tier != "offline" {
-			tiers[tier] = append(tiers[tier], c)
+			tiers[tier] = append(tiers[tier], liveCase{name: c.Name, c: c, steps: c.Script.spec().live})
 		}
 	}
-	for _, tier := range []string{"plan", "lifecycle", "expensive"} {
+	for _, tier := range []string{"gating", "plan", "lifecycle", "expensive"} {
 		cases := tiers[tier]
 		if len(cases) == 0 {
 			continue
@@ -65,15 +69,22 @@ func Run(t *testing.T, s Suite) {
 				t.Skipf("set %s=1 to run the expensive cases", EnvExpensive)
 			}
 			t.Parallel()
-			for _, c := range cases {
-				t.Run(c.Name, func(t *testing.T) {
+			for _, lc := range cases {
+				t.Run(lc.name, func(t *testing.T) {
 					t.Parallel()
-					r := &runner{suite: s, c: c, data: liveData(), version: s.version(c), client: client, rec: &recorder{}}
-					r.run(t)
+					r := &runner{suite: s, c: lc.c, data: liveData(), version: s.version(lc.c), client: client, rec: &recorder{}}
+					r.run(t, lc.steps(r))
 				})
 			}
 		})
 	}
+}
+
+// liveCase is a subtest of Run: a case of the suite, or a generated one.
+type liveCase struct {
+	name  string
+	c     Case
+	steps func(*runner) []step
 }
 
 func liveData() Data {
@@ -88,20 +99,12 @@ func liveData() Data {
 	}}
 }
 
-// gating is the kind of the generated case: it is not a Script a suite can
-// use.
-const gating scriptKind = -1
-
-// gatingCase checks how the provider policy and resource_plugin gate the
-// diagnostics of the plugin, with the suite's Gating body.
-func (s Suite) gatingCase() Case {
-	return Case{Name: "gating", Script: Script{kind: gating, to: s.Gating}}
-}
-
 // step is one Terraform step of a case.
 type step struct {
-	label  string
-	toggle toggle
+	label string
+	// version overrides the case's API version.
+	version string
+	toggle  toggle
 	// body nil leaves the resource out of the configuration.
 	body   M
 	suffix string
@@ -130,8 +133,7 @@ type runner struct {
 	rec     *recorder
 }
 
-func (r *runner) run(t *testing.T) {
-	steps := r.steps()
+func (r *runner) run(t *testing.T, steps []step) {
 	tcSteps := make([]resource.TestStep, len(steps))
 	for i, st := range steps {
 		var prev *step
@@ -159,7 +161,7 @@ func (r *runner) run(t *testing.T) {
 
 func (r *runner) testStep(t *testing.T, i int, prev *step, st step) resource.TestStep {
 	ts := resource.TestStep{
-		Config: r.suite.config(r.data, r.version, st.toggle, st.body, r.suite.resourceName(r.data, r.c)+st.suffix, r.c.extra(r.data, append(append([]RemoteCheck{}, st.checks...), st.outputs...))),
+		Config: r.config(st),
 		PreConfig: func() {
 			if prev != nil {
 				if err := r.verify(i-1, *prev); err != nil {
@@ -201,6 +203,17 @@ func (r *runner) testStep(t *testing.T, i int, prev *step, st step) resource.Tes
 		}
 	}
 	return ts
+}
+
+// config renders the configuration of st.
+func (r *runner) config(st step) string {
+	return r.suite.config(r.data, configuration{
+		version: cmp.Or(st.version, r.version),
+		toggle:  st.toggle,
+		body:    st.body,
+		name:    r.suite.resourceName(r.data, r.c) + st.suffix,
+		more:    r.c.extra(r.data, append(slices.Clone(st.checks), st.outputs...)),
+	})
 }
 
 func (r *runner) verify(i int, st step) error {
@@ -265,134 +278,137 @@ func errorPattern(summary string, rules []string) *regexp.Regexp {
 	return regexp.MustCompile(regexp.QuoteMeta(summary) + `[\s\S]*\(rule[\s│]+` + "`(?:" + strings.Join(quoted, "|") + ")`" + `\)`)
 }
 
-// steps returns the steps of the case. Notation: on runs every rule, off
-// disables the case's rules, raw also disables schema validation so the
-// request reaches Azure.
-func (r *runner) steps() []step {
-	s := r.c.Script
-	rules := r.c.Rules
-	on, off, raw := on(), ruleOff(rules...), unchecked(rules...)
-	absent := []expectation{{rules: rules, absent: true}}
-	if s.kind == gating {
-		return r.gatingSteps()
-	}
+// The step builders below use this notation: on runs every rule, off
+// disables the case's rules, and unguarded also disables schema validation,
+// so the request reaches Azure as the configuration has it.
 
+func (r *runner) off() toggle       { return ruleOff(r.c.Rules...) }
+func (r *runner) unguarded() toggle { return unchecked(r.c.Rules...) }
+
+// absent expects that no diagnostic names the case's rules.
+func (r *runner) absent() []expectation {
+	return []expectation{{rules: r.c.Rules, absent: true}}
+}
+
+func (r *runner) create(t toggle, body M) step {
+	return step{label: "create with " + t.String(), toggle: t, body: body}
+}
+
+// evidence sends body with t, which disables the case's rules: the step
+// shows what Azure does with the request. It returns nil for NoEvidence, and
+// whether Azure applies the request.
+func (r *runner) evidence(t toggle, body M) (*step, bool) {
+	ev := r.c.Script.evidence
+	st := step{label: "evidence with " + t.String() + ": " + ev.String(), toggle: t, body: body, expect: r.absent()}
+	switch ev.kind {
+	case evidenceNone:
+		return nil, false
+	case evidenceRejects:
+		st.err = regexp.MustCompile(ev.pattern)
+	case evidenceIgnores:
+		st.nonEmpty = true
+		st.checks = ev.checks
+	case evidenceAccepts:
+		st.checks = ev.checks
+	}
+	return &st, ev.kind != evidenceRejects
+}
+
+// diagnosticSteps plan the body, or create from and plan the change: the
+// rules report the finding with every rule on and nothing with them off,
+// and Azure answers the request with the evidence.
+func (r *runner) diagnosticSteps() []step {
+	s, k := r.c.Script, r.c.Script.spec()
 	var steps []step
-	add := func(st step) { steps = append(steps, st) }
-	create := func(t toggle, body M) {
-		add(step{label: "create with " + t.String(), toggle: t, body: body})
+	label := "plan"
+	if k.change {
+		steps = append(steps, r.create(on(), s.from))
+		label = "plan the change"
 	}
-	finding := func(summary string) []expectation {
-		return []expectation{{summary: summary, rules: rules, fragment: s.expect}}
+	finding := step{label: label + " with " + on().String(), toggle: on(), body: s.to, plan: true, nonEmpty: true}
+	summary := summaryWarning
+	if k.severity == plugins.Error {
+		summary = summaryInvalid
+		finding.err = errorPattern(summaryInvalid, r.c.Rules)
 	}
-	// evidence sends body with the case's rules off.
-	evidence := func(t toggle, body M) bool {
-		ev := s.evidence
-		st := step{label: "evidence with " + t.String() + ": " + ev.String(), toggle: t, body: body, expect: absent}
-		switch ev.kind {
-		case evidenceNone:
-			return false
-		case evidenceRejects:
-			st.err = regexp.MustCompile(ev.pattern)
-		case evidenceIgnores:
-			st.nonEmpty = true
-			st.checks = ev.checks
-		case evidenceAccepts:
-			st.checks = ev.checks
-		}
-		add(st)
-		return ev.kind != evidenceRejects
-	}
-
-	switch s.kind {
-	case flagsOnCreate, warnsOnCreate:
-		on := step{label: "plan with " + on.String(), toggle: on, body: s.to, plan: true, nonEmpty: true}
-		if s.kind == flagsOnCreate {
-			on.err = errorPattern(summaryInvalid, rules)
-			on.expect = finding(summaryInvalid)
-		} else {
-			on.expect = finding(summaryWarning)
-		}
-		add(on)
-		add(step{label: "plan with " + off.String(), toggle: off, body: s.to, plan: true, nonEmpty: true, expect: absent})
-		evidence(raw, s.to)
-
-	case rejectsChange, warnsOnChange:
-		create(on, s.from)
-		st := step{label: "plan the change with " + on.String(), toggle: on, body: s.to, plan: true, nonEmpty: true}
-		if s.kind == rejectsChange {
-			st.err = errorPattern(summaryInvalid, rules)
-			st.expect = finding(summaryInvalid)
-		} else {
-			st.expect = finding(summaryWarning)
-		}
-		add(st)
-		add(step{label: "plan the change with " + off.String(), toggle: off, body: s.to, plan: true, nonEmpty: true, expect: absent})
-		evidence(raw, s.to)
-
-	case replacesOnChange:
-		create(on, s.from)
-		add(step{label: "plan the change with " + off.String(), toggle: off, body: s.to, plan: true, nonEmpty: true,
-			action: plancheck.ResourceActionUpdate, expect: absent})
-		if evidence(raw, s.to) {
-			create(on, s.from)
-		}
-		add(step{label: "replace with " + on.String(), toggle: on, body: s.to, action: plancheck.ResourceActionReplace,
-			expect: []expectation{{summary: summaryReplace, rules: rules, fragment: s.expect}}})
-
-	case keepsInPlace:
-		create(on, s.from)
-		add(step{label: "update with " + on.String(), toggle: on, body: s.to, action: plancheck.ResourceActionUpdate, expect: absent})
-
-	case preserves, resends, omits, clears:
-		create(on, s.from)
-		if evidence(off, s.to) {
-			create(on, s.from)
-		}
-		add(step{label: "update with " + on.String(), toggle: on, body: s.to, action: plancheck.ResourceActionUpdate,
-			checks: s.checks, expect: []expectation{{summary: summaryAdjusted, rules: rules}}})
-
-	case sendsOnCreate:
-		if evidence(off, s.to) {
-			add(step{label: "remove the resource", toggle: on})
-		}
-		add(step{label: "create with " + on.String(), toggle: on, body: s.to, suffix: "2", action: plancheck.ResourceActionCreate,
-			checks: s.checks, expect: []expectation{{summary: summaryAdjusted, rules: rules}}})
-
-	case noDrift:
-		if s.from != nil {
-			// Another client writes from, past the checks of the provider.
-			// Every step skips them, so schema_validation_enabled stays put.
-			raw, rawOff := unchecked(), unchecked(r.c.Rules...)
-			add(step{label: "create from with " + raw.String(), toggle: raw, body: s.from, checks: s.checks})
-			add(step{label: "plan to with " + raw.String(), toggle: raw, body: s.to, plan: true})
-			add(step{label: "plan to with " + rawOff.String(), toggle: rawOff, body: s.to, plan: true, nonEmpty: true})
-			break
-		}
-		add(step{label: "create with " + on.String(), toggle: on, body: s.to, checks: s.checks})
-		add(step{label: "refresh with " + off.String(), toggle: off, body: s.to, plan: true, nonEmpty: true})
+	finding.expect = []expectation{{summary: summary, rules: r.c.Rules, fragment: s.expect}}
+	steps = append(steps, finding,
+		step{label: label + " with " + r.off().String(), toggle: r.off(), body: s.to, plan: true, nonEmpty: true, expect: r.absent()})
+	if ev, _ := r.evidence(r.unguarded(), s.to); ev != nil {
+		steps = append(steps, *ev)
 	}
 	return steps
 }
 
-func (r *runner) gatingSteps() []step {
-	body := r.c.Script.to
-	inherit := toggle{}
-	unknown := ruleOff(gatingRule)
-	unknown.mode = ""
-	var ids []string
-	if p, err := r.suite.compiled(r.version); err == nil {
-		for _, info := range p.RuleInfos() {
-			ids = append(ids, info.ID)
+func (r *runner) replaceSteps() []step {
+	s := r.c.Script
+	steps := []step{
+		r.create(on(), s.from),
+		{label: "plan the change with " + r.off().String(), toggle: r.off(), body: s.to, plan: true, nonEmpty: true,
+			action: plancheck.ResourceActionUpdate, expect: r.absent()},
+	}
+	if ev, applied := r.evidence(r.unguarded(), s.to); ev != nil {
+		steps = append(steps, *ev)
+		if applied {
+			// The state keeps the applied body, so recreate from scratch.
+			steps = append(steps, step{label: "remove the resource", toggle: on()}, r.create(on(), s.from))
 		}
 	}
-	none := []expectation{{rules: ids, absent: true}}
+	return append(steps, step{label: "replace with " + on().String(), toggle: on(), body: s.to, action: plancheck.ResourceActionReplace,
+		expect: []expectation{{summary: summaryReplace, rules: r.c.Rules, fragment: s.expect}}})
+}
+
+func (r *runner) keepSteps() []step {
+	s := r.c.Script
 	return []step{
-		{label: "plan with plugins disabled", toggle: toggle{pluginsOff: true}, body: body, plan: true, nonEmpty: true, expect: none},
-		{label: "plan with resource_plugin = off", toggle: toggle{mode: plugins.ModeOff}, body: body, plan: true, nonEmpty: true, expect: none},
-		{label: "plan with resource_plugin inherited", toggle: inherit, body: body, plan: true, nonEmpty: true,
-			err: regexp.MustCompile(regexp.QuoteMeta(summaryInvalid))},
-		{label: "plan with an unknown disabled rule", toggle: unknown, body: body, plan: true, nonEmpty: true,
-			err: regexp.MustCompile(`no rule has ID`)},
+		r.create(on(), s.from),
+		{label: "update with " + on().String(), toggle: on(), body: s.to, action: plancheck.ResourceActionUpdate, expect: r.absent()},
+	}
+}
+
+// requestSteps send the request with the rules off, then with them on: the
+// plan reports the request edit and the checks hold after it.
+func (r *runner) requestSteps() []step {
+	s := r.c.Script
+	adjusted := []expectation{{summary: summaryAdjusted, rules: r.c.Rules}}
+	if !s.change() {
+		var steps []step
+		if ev, applied := r.evidence(r.off(), s.to); ev != nil {
+			steps = append(steps, *ev)
+			if applied {
+				steps = append(steps, step{label: "remove the resource", toggle: on()})
+			}
+		}
+		return append(steps, step{label: "create with " + on().String(), toggle: on(), body: s.to, suffix: "2",
+			action: plancheck.ResourceActionCreate, checks: s.checks, expect: adjusted})
+	}
+	steps := []step{r.create(on(), s.from)}
+	if ev, applied := r.evidence(r.off(), s.to); ev != nil {
+		steps = append(steps, *ev)
+		if applied {
+			steps = append(steps, r.create(on(), s.from))
+		}
+	}
+	return append(steps, step{label: "update with " + on().String(), toggle: on(), body: s.to,
+		action: plancheck.ResourceActionUpdate, checks: s.checks, expect: adjusted})
+}
+
+func (r *runner) noDriftSteps() []step {
+	s := r.c.Script
+	return []step{
+		{label: "create with " + on().String(), toggle: on(), body: s.to, checks: s.checks},
+		{label: "refresh with " + r.off().String(), toggle: r.off(), body: s.to, plan: true, nonEmpty: true},
+	}
+}
+
+// noDiffSteps have another client write from, past the checks of the
+// provider: every step skips them, so schema_validation_enabled stays put.
+func (r *runner) noDiffSteps() []step {
+	s := r.c.Script
+	direct := unchecked()
+	return []step{
+		{label: "create from with " + direct.String(), toggle: direct, body: s.from, checks: s.checks},
+		{label: "plan to with " + direct.String(), toggle: direct, body: s.to, plan: true},
+		{label: "plan to with " + r.unguarded().String(), toggle: r.unguarded(), body: s.to, plan: true, nonEmpty: true},
 	}
 }
