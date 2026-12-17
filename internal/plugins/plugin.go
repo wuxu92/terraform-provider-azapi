@@ -408,7 +408,7 @@ func (p *Plugin) compile() error {
 		if req.Severity == Warning {
 			severity = "warning"
 		}
-		if err := info(req.ruleID(), KindRequirement, EffectDiagnostics, req.Path, severity+": "+req.Message); err != nil {
+		if err := info(req.RuleID(), KindRequirement, EffectDiagnostics, req.Path, severity+": "+req.Message); err != nil {
 			return err
 		}
 		// validate has parsed every path; record them for the resolve gate.

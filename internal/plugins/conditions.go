@@ -448,8 +448,8 @@ func ForEach(arrayPath string, r Requirement) Requirement {
 	return r
 }
 
-// ruleID returns the ID of r.
-func (r Requirement) ruleID() string {
+// RuleID returns the ID of the rule r declares: ID, or "requirement:<Path>".
+func (r Requirement) RuleID() string {
 	if r.ID != "" {
 		return r.ID
 	}
@@ -594,7 +594,7 @@ func (r Requirement) check(s scope, at string, out []Finding) []Finding {
 	if strings.HasPrefix(path, ".") {
 		path = at + path
 	}
-	return append(out, Finding{Rule: r.ruleID(), Path: path, Message: expandPaths(r.Message, s), Severity: r.Severity})
+	return append(out, Finding{Rule: r.RuleID(), Path: path, Message: expandPaths(r.Message, s), Severity: r.Severity})
 }
 
 // expandPaths replaces {<path>} in message with the effective value at path.
