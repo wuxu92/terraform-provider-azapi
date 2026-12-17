@@ -201,7 +201,8 @@ func StorageAccounts() plugins.Plugin {
 				Path: "properties.encryption.requireInfrastructureEncryption",
 				Evidence: "seen live with API version 2025-06-01: an update that sends the property is rejected as read-only " +
 					"when the account was created without it, even with Azure's value false, and an update that omits it keeps Azure's value; " +
-					"an update that sends a changed value is rejected as read-only; an update that sends null is accepted and leaves the property unset",
+					"an update that sends a changed value is rejected as read-only; an update that sends null is accepted and leaves the property unset " +
+					"when the account was created without it, and is rejected as read-only when the account was created with it",
 				// A change is sent, so Azure rejects it instead of the update
 				// dropping it when ForceNew does not replace the account.
 				SendChanges: true,

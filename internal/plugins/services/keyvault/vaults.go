@@ -51,9 +51,10 @@ func Vaults() plugins.Plugin {
 					"cannot change from {from} to {to}: the retention period is fixed once set; create a new vault to use a different period"),
 			},
 			RequiredOnCreate: []plugins.RequiredValue{{
-				Path:     "properties.accessPolicies",
-				Value:    []any{},
-				Evidence: "seen live: the API rejects a vault without accessPolicies, even with RBAC authorization",
+				Path:  "properties.accessPolicies",
+				Value: []any{},
+				Evidence: "seen live: the API rejects a vault without accessPolicies unless it enables RBAC authorization; " +
+					"an RBAC vault created without them has an empty list, the value sent",
 				Upstream: accessPoliciesIssue,
 			}},
 			PreserveChildren: []plugins.RequestRule{{
