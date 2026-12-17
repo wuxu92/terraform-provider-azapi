@@ -199,8 +199,8 @@ const (
 	KindListKeys         RuleKind = "list_keys"
 )
 
-// id returns the ID of the rule of kind k at the path raw.
-func (k RuleKind) id(raw string) string {
+// ID returns the ID of the rule of kind k at the path raw.
+func (k RuleKind) ID(raw string) string {
 	return string(k) + ":" + raw
 }
 
@@ -338,7 +338,7 @@ func (p *Plugin) compile() error {
 		if err != nil {
 			return err
 		}
-		rule := validateRule{id: KindValidate.id(raw), raw: raw, path: parsed}
+		rule := validateRule{id: KindValidate.ID(raw), raw: raw, path: parsed}
 		for _, check := range checks {
 			if nestsDirectCheck(check) {
 				return fmt.Errorf("validate path %q: KnownValues and AsWarning must be direct checks, not inside All, Any or AsWarning", raw)
@@ -373,7 +373,7 @@ func (p *Plugin) compile() error {
 		if err != nil {
 			return err
 		}
-		id := KindDeprecated.id(raw)
+		id := KindDeprecated.ID(raw)
 		if err := info(id, KindDeprecated, EffectDiagnostics, raw, r.Deprecated[raw]); err != nil {
 			return err
 		}
@@ -394,7 +394,7 @@ func (p *Plugin) compile() error {
 		if err != nil {
 			return err
 		}
-		if err := info(KindForceNew.id(raw), KindForceNew, EffectReplace, raw, "cannot be changed in place, so a change replaces the resource"); err != nil {
+		if err := info(KindForceNew.ID(raw), KindForceNew, EffectReplace, raw, "cannot be changed in place, so a change replaces the resource"); err != nil {
 			return err
 		}
 		p.forceNew = append(p.forceNew, parsed)
@@ -444,7 +444,7 @@ func (p *Plugin) compile() error {
 				messages = append(messages, t.Message)
 			}
 		}
-		if err := info(KindTransition.id(raw), KindTransition, effect, raw, strings.Join(messages, "; ")); err != nil {
+		if err := info(KindTransition.ID(raw), KindTransition, effect, raw, strings.Join(messages, "; ")); err != nil {
 			return err
 		}
 		p.transitions = append(p.transitions, transitionRule{raw: raw, path: parsed, transitions: transitions})
@@ -466,7 +466,7 @@ func (p *Plugin) compile() error {
 		if ret.Severity == Warning {
 			summary = "warning: " + summary
 		}
-		if err := info(KindRetired.id(ret.Path), KindRetired, EffectDiagnostics, ret.Path, summary); err != nil {
+		if err := info(KindRetired.ID(ret.Path), KindRetired, EffectDiagnostics, ret.Path, summary); err != nil {
 			return err
 		}
 		p.retired = append(p.retired, retirementRule{path: parsed, Retirement: ret})
@@ -503,7 +503,7 @@ func (p *Plugin) compile() error {
 			if rule.SendChanges && kind != KindOmitOnUpdate {
 				return nil, fmt.Errorf("%s path %q: SendChanges is for OmitOnUpdate only", kind, rule.Path)
 			}
-			id := kind.id(rule.Path)
+			id := kind.ID(rule.Path)
 			ruleSummary := summary
 			if rule.SendChanges {
 				ruleSummary = "is sent on update only when it differs from the value Azure has"
@@ -550,7 +550,7 @@ func (p *Plugin) compile() error {
 		if err != nil {
 			return err
 		}
-		id := KindRequiredOnCreate.id(rule.Path)
+		id := KindRequiredOnCreate.ID(rule.Path)
 		if err := info(id, KindRequiredOnCreate, EffectRequest, rule.Path, "a create request that omits it sends "+display(jsonValue(rule.Value))); err != nil {
 			return err
 		}
@@ -569,7 +569,7 @@ func (p *Plugin) compile() error {
 		if err != nil {
 			return err
 		}
-		id := KindEquivalent.id(raw)
+		id := KindEquivalent.ID(raw)
 		if err := info(id, KindEquivalent, EffectDrift, raw, "a remote value written differently counts as the configured value"); err != nil {
 			return err
 		}
@@ -591,7 +591,7 @@ func (p *Plugin) compile() error {
 		if err != nil {
 			return err
 		}
-		id := KindListKeys.id(raw)
+		id := KindListKeys.ID(raw)
 		if err := info(id, KindListKeys, EffectDrift, raw, "items match by "+r.ListKeys[raw]); err != nil {
 			return err
 		}

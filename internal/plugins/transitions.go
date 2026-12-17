@@ -230,7 +230,7 @@ func (r transitionRule) check(p *Plugin, d Diff, out *DiffResult) {
 		if !t.matches(prior, planned) {
 			continue
 		}
-		finding := Finding{Rule: KindTransition.id(r.raw), Path: r.raw,
+		finding := Finding{Rule: KindTransition.ID(r.raw), Path: r.raw,
 			Message: strings.NewReplacer("{from}", prior.Value, "{to}", planned.Value).Replace(t.Message)}
 		switch t.Outcome {
 		case Reject:
@@ -300,7 +300,7 @@ func (r retirementRule) check(p *Plugin, d Diff, today string, out *DiffResult) 
 	if !equalFoldAny(planned, r.Values...) {
 		return
 	}
-	finding := Finding{Rule: KindRetired.id(r.Path), Path: r.Path, Message: fmt.Sprintf("is %s, which is retired: %s", planned, r.Message)}
+	finding := Finding{Rule: KindRetired.ID(r.Path), Path: r.Path, Message: fmt.Sprintf("is %s, which is retired: %s", planned, r.Message)}
 	prior, _ := p.priorSide(d, r.path, r.Path)
 	if s, _ := prior.(string); r.Severity == Warning || strings.EqualFold(s, planned) {
 		finding.Severity = Warning

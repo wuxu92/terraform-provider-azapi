@@ -457,7 +457,7 @@ func (r Requirement) RuleID() string {
 	if strings.HasPrefix(p, ".") {
 		p = r.each + "[]" + p
 	}
-	return KindRequirement.id(p)
+	return KindRequirement.ID(p)
 }
 
 // RequiredWhen returns one requirement per path: when `when` holds, the path
