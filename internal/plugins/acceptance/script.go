@@ -105,6 +105,13 @@ type Script struct {
 	expect   string
 	evidence Evidence
 	checks   []RemoteCheck
+	// through is the body a change script updates from to before to, and
+	// throughChecks hold after that update.
+	through       M
+	throughChecks []RemoteCheck
+	// nullShowsDiff expects the plan after a request script's update with
+	// every rule on not to be empty.
+	nullShowsDiff bool
 }
 
 func (s Script) spec() kindSpec {
@@ -165,6 +172,29 @@ func ReplacesOnChange(from, to M, ev Evidence) Script {
 // their message.
 func (s Script) Saying(fragment string) Script {
 	s.expect = fragment
+	return s
+}
+
+// Through has a change script update the resource it creates from to body,
+// with every rule on, before it plans or applies to: Azure then has values
+// the configuration no longer sets, e.g. a create-only property the update
+// omits, which the prior state lacks. remote holds for the resource as Azure
+// returns it after the update; offline it is applied to body to make the
+// document Azure returns, the remote values the rules read. The update must
+// apply in place.
+func (s Script) Through(body M, remote ...RemoteCheck) Script {
+	s.through = body
+	s.throughChecks = remote
+	return s
+}
+
+// NullShowsDiff marks a request script whose to sets a rule's property to
+// null while Azure keeps a value there: without ignore_null_property,
+// azapi_resource refreshes the value Azure returns into the state, so the
+// plan after the update with every rule on is not empty. The live case
+// expects that plan to update the resource.
+func (s Script) NullShowsDiff() Script {
+	s.nullShowsDiff = true
 	return s
 }
 
@@ -252,6 +282,19 @@ func (c Case) validateScript() []string {
 	}
 	if ev.kind == evidenceRejects && ev.pattern == "" {
 		add("AzureRejects needs a pattern")
+	}
+	if s.through != nil {
+		if !k.change || s.kind == noDiff {
+			add("%s cannot go through another body", s)
+		}
+		for _, rc := range s.throughChecks {
+			if rc.kind == remoteLen {
+				add("the Through checks cannot use RemoteLen")
+			}
+		}
+	}
+	if s.nullShowsDiff && k.ruleKind == "" {
+		add("NullShowsDiff is for request scripts only")
 	}
 	if s.kind == noDrift || s.kind == noDiff {
 		if len(s.checks) == 0 {

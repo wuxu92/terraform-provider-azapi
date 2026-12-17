@@ -89,7 +89,7 @@ func evaluate(p *plugins.Plugin, version string, with toggle, req planRequest, s
 	if update {
 		diff.Prior = req.from
 		if !req.noRemote {
-			diff.Remote = p.RemoteDocument(plugins.Copy(req.from))
+			diff.Remote = p.RemoteDocument(plugins.Copy(req.remoteBody()))
 		}
 		if created := plugins.Activate(p, version, creator.policy(p.Type), plugins.ModeFull); created != nil {
 			owned = created.OwnedPaths(req.from)
@@ -111,7 +111,7 @@ func evaluate(p *plugins.Plugin, version string, with toggle, req planRequest, s
 	e.edits = a.PlannedEdits(plugins.Copy(planned).(map[string]any), update, owned)
 	put := &plugins.Put{Body: plugins.Copy(planned).(map[string]any), Update: update, Owned: owned}
 	if update && a.PutNeedsRemote(put.Body, owned) {
-		put.Remote = plugins.Copy(req.from).(map[string]any)
+		put.Remote = plugins.Copy(req.remoteBody()).(map[string]any)
 	}
 	e.put = a.PreparePut(put)
 	e.sent = put.Body

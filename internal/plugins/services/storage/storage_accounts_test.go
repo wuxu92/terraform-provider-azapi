@@ -276,6 +276,19 @@ func storageAccountsSuite() acceptance.Suite {
 				readOnly("requireInfrastructureEncryption")),
 		},
 		{
+			// Azure keeps the value an update omits, so setting it once the
+			// configuration no longer has it still replaces: the rule reads
+			// the value Azure has, not the default.
+			Name: "requireInfrastructureEncryptionKeptReplaces", Rules: []string{"force_new:properties.encryption.requireInfrastructureEncryption"},
+			Script: acceptance.ReplacesOnChange(
+				account(M{"accessTier": "Hot", "encryption": encryption(nil, M{"requireInfrastructureEncryption": true})}),
+				account(M{"accessTier": "Cool", "encryption": encryption(nil, M{"requireInfrastructureEncryption": false})}),
+				readOnly("requireInfrastructureEncryption"),
+			).Through(account(M{"accessTier": "Cool", "encryption": encryption(nil, nil)}),
+				acceptance.Remote("properties.encryption.requireInfrastructureEncryption", true),
+				acceptance.Remote("properties.accessTier", "Cool")),
+		},
+		{
 			Name: "queueKeyTypeReplaces", Rules: []string{"force_new:properties.encryption.services.queue.keyType"},
 			Script: acceptance.ReplacesOnChange(account(M{"encryption": encryption(nil, nil)}),
 				account(M{"encryption": encryption(M{"queue": M{"keyType": "Account"}}, nil)}),
@@ -470,6 +483,21 @@ func storageAccountsSuite() acceptance.Suite {
 				acceptance.RemoteAbsent("properties.encryption.requireInfrastructureEncryption"),
 				acceptance.Remote("properties.accessTier", "Cool"),
 			),
+		},
+		{
+			// Azure rejects an explicit null on an account created with the
+			// property as read-only; the plugin omits it and Azure keeps the
+			// value. azapi_resource refreshes that value into the state, so
+			// the next plan shows a diff unless the configuration sets
+			// ignore_null_property.
+			Name: "encryptionUpdateOmitsNullKeptInfrastructureEncryption", Rules: []string{"omit_on_update:properties.encryption.requireInfrastructureEncryption"},
+			Script: acceptance.Omits(
+				account(M{"accessTier": "Hot", "encryption": encryption(nil, M{"requireInfrastructureEncryption": true})}),
+				account(M{"accessTier": "Cool", "encryption": encryption(nil, M{"requireInfrastructureEncryption": nil})}),
+				readOnly("requireInfrastructureEncryption"),
+				acceptance.Remote("properties.encryption.requireInfrastructureEncryption", true),
+				acceptance.Remote("properties.accessTier", "Cool"),
+			).NullShowsDiff(),
 		},
 		{
 			// An account created with the property keeps it when an update

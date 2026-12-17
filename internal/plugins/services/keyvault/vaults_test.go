@@ -10,8 +10,13 @@ import (
 
 type M = acceptance.M
 
-// vault returns a vault body: valid properties with set applied, a nil value
-// removing the property.
+type omit struct{}
+
+// omitted, as a value in vault's set, removes the property from the body.
+var omitted = omit{}
+
+// vault returns a vault body: valid properties with set applied. A nil value
+// sets the property to an explicit null; omitted removes it.
 func vault(set M) M {
 	properties := M{
 		"tenantId":                  acceptance.TenantID,
@@ -20,7 +25,7 @@ func vault(set M) M {
 		"accessPolicies":            []any{},
 	}
 	for k, v := range set {
-		if v == nil {
+		if v == omitted {
 			delete(properties, k)
 		} else {
 			properties[k] = v
@@ -216,16 +221,21 @@ func vaultsSuite() acceptance.Suite {
 			},
 			{
 				Name: "createSendsAccessPolicies", Rules: []string{"required_on_create:properties.accessPolicies"},
-				Script: acceptance.SendsOnCreate(vault(M{"accessPolicies": nil}), acceptance.AzureRejects(`The parameter accessPolicies is not specified`),
+				Script: acceptance.SendsOnCreate(vault(M{"accessPolicies": omitted}), acceptance.AzureRejects(`The parameter accessPolicies is not specified`),
 					acceptance.RemoteLen("properties.accessPolicies", 0)),
+			},
+			{
+				Name: "createSendsNullAccessPolicies", Rules: []string{"required_on_create:properties.accessPolicies"},
+				Script: acceptance.SendsOnCreate(vault(M{"accessPolicies": nil}), acceptance.AzureRejects(`The parameter accessPolicies is not specified`),
+					acceptance.RemoteLen("properties.accessPolicies", 0)).NullShowsDiff(),
 			},
 			{
 				Name: "updatePreservesAccessPolicies", Rules: []string{"preserve_children:properties.accessPolicies"},
 				Script: acceptance.Preserves(
-					vault(M{"accessPolicies": []any{policy(M{"keys": []any{"Get"}})}}),
+					vault(M{"accessPolicies": []any{policy(M{"keys": []any{"Get"}})}, "enabledForDeployment": false}),
 					// Azure ignores an update sent with createMode recover, so
 					// enabledForDeployment shows the update omits it.
-					vault(M{"accessPolicies": nil, "enabledForDeployment": true, "createMode": "recover"}),
+					vault(M{"accessPolicies": omitted, "enabledForDeployment": true, "createMode": "recover"}),
 					acceptance.AzureRejects(`The parameter accessPolicies is not specified`),
 					acceptance.RemoteLen("properties.accessPolicies", 1),
 					acceptance.Remote("properties.accessPolicies[0].tenantId", acceptance.TenantID),
@@ -235,11 +245,32 @@ func vaultsSuite() acceptance.Suite {
 				),
 			},
 			{
+				Name: "updatePreservesNullAccessPolicies", Rules: []string{"preserve_children:properties.accessPolicies"},
+				Script: acceptance.Preserves(
+					vault(M{"accessPolicies": []any{policy(M{"keys": []any{"Get"}})}, "enabledForDeployment": false}),
+					vault(M{"accessPolicies": nil, "enabledForDeployment": true}),
+					acceptance.AzureRejects(`The parameter accessPolicies is not specified`),
+					acceptance.RemoteLen("properties.accessPolicies", 1),
+					acceptance.Remote("properties.accessPolicies[0].objectId", acceptance.ObjectID),
+					acceptance.Remote("properties.enabledForDeployment", true),
+				).NullShowsDiff(),
+			},
+			{
 				Name: "updateOmitsCreateMode", Rules: []string{"omit_on_update:properties.createMode"},
 				Script: acceptance.Omits(
-					vault(nil),
+					vault(M{"enabledForDeployment": false}),
 					vault(M{"createMode": "recover", "enabledForDeployment": true}),
 					acceptance.AzureIgnores(acceptance.Remote("properties.enabledForDeployment", false)),
+					acceptance.Remote("properties.enabledForDeployment", true),
+				),
+			},
+			{
+				// Azure returns no createMode, so the null leaves no diff.
+				Name: "updateOmitsNullCreateMode", Rules: []string{"omit_on_update:properties.createMode"},
+				Script: acceptance.Omits(
+					vault(M{"enabledForDeployment": false}),
+					vault(M{"createMode": nil, "enabledForDeployment": true}),
+					acceptance.AzureAccepts(acceptance.Remote("properties.enabledForDeployment", true)),
 					acceptance.Remote("properties.enabledForDeployment", true),
 				),
 			},

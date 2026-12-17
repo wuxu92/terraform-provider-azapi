@@ -116,7 +116,9 @@ type step struct {
 	plan   bool
 	// nonEmpty expects the plan after the step to change the resource.
 	nonEmpty bool
-	err      *regexp.Regexp
+	// after is the action of the plan after an apply step and refresh.
+	after plancheck.ResourceActionType
+	err   *regexp.Regexp
 	// action is the planned action of the resource: before the apply, or
 	// for a plan step in its plan.
 	action plancheck.ResourceActionType
@@ -188,6 +190,9 @@ func (r *runner) testStep(t *testing.T, i int, prev *step, st step) resource.Tes
 		} else {
 			ts.ConfigPlanChecks.PreApply = []plancheck.PlanCheck{check}
 		}
+	}
+	if st.after != "" {
+		ts.ConfigPlanChecks.PostApplyPostRefresh = []plancheck.PlanCheck{plancheck.ExpectResourceAction(resourceAddress, st.after)}
 	}
 	if len(st.checks) != 0 {
 		ts.Check = func(state *terraform.State) error {
@@ -301,6 +306,18 @@ func (r *runner) create(t toggle, body M) step {
 	return step{label: "create with " + t.String(), toggle: t, body: body}
 }
 
+// setup creates from with every rule on and, for a Through script, updates
+// it to the Through body.
+func (r *runner) setup() []step {
+	s := r.c.Script
+	steps := []step{r.create(on(), s.from)}
+	if s.through != nil {
+		steps = append(steps, step{label: "update to the Through body with " + on().String(), toggle: on(), body: s.through,
+			action: plancheck.ResourceActionUpdate, checks: s.throughChecks, expect: r.absent()})
+	}
+	return steps
+}
+
 // evidence sends body with t, which disables the case's rules: the step
 // shows what Azure does with the request. It returns nil for NoEvidence, and
 // whether Azure applies the request.
@@ -330,7 +347,7 @@ func (r *runner) diagnosticSteps() []step {
 	var steps []step
 	label := "plan"
 	if k.change {
-		steps = append(steps, r.create(on(), s.from))
+		steps = append(steps, r.setup()...)
 		label = "plan the change"
 	}
 	finding := step{label: label + " with " + on().String(), toggle: on(), body: s.to, plan: true, nonEmpty: true}
@@ -350,16 +367,15 @@ func (r *runner) diagnosticSteps() []step {
 
 func (r *runner) replaceSteps() []step {
 	s := r.c.Script
-	steps := []step{
-		r.create(on(), s.from),
-		{label: "plan the change with " + r.off().String(), toggle: r.off(), body: s.to, plan: true, nonEmpty: true,
-			action: plancheck.ResourceActionUpdate, expect: r.absent()},
-	}
+	steps := append(r.setup(),
+		step{label: "plan the change with " + r.off().String(), toggle: r.off(), body: s.to, plan: true, nonEmpty: true,
+			action: plancheck.ResourceActionUpdate, expect: r.absent()})
 	if ev, applied := r.evidence(r.unguarded(), s.to); ev != nil {
 		steps = append(steps, *ev)
 		if applied {
 			// The state keeps the applied body, so recreate from scratch.
-			steps = append(steps, step{label: "remove the resource", toggle: on()}, r.create(on(), s.from))
+			steps = append(steps, step{label: "remove the resource", toggle: on()})
+			steps = append(steps, r.setup()...)
 		}
 	}
 	return append(steps, step{label: "replace with " + on().String(), toggle: on(), body: s.to, action: plancheck.ResourceActionReplace,
@@ -368,17 +384,21 @@ func (r *runner) replaceSteps() []step {
 
 func (r *runner) keepSteps() []step {
 	s := r.c.Script
-	return []step{
-		r.create(on(), s.from),
-		{label: "update with " + on().String(), toggle: on(), body: s.to, action: plancheck.ResourceActionUpdate, expect: r.absent()},
-	}
+	return append(r.setup(),
+		step{label: "update with " + on().String(), toggle: on(), body: s.to, action: plancheck.ResourceActionUpdate, expect: r.absent()})
 }
 
 // requestSteps send the request with the rules off, then with them on: the
-// plan reports the request edit and the checks hold after it.
+// plan reports the request edit and the checks hold after it. For a
+// NullShowsDiff script, the plan after it updates the resource.
 func (r *runner) requestSteps() []step {
 	s := r.c.Script
 	adjusted := []expectation{{summary: summaryAdjusted, rules: r.c.Rules}}
+	apply := step{label: "update with " + on().String(), toggle: on(), body: s.to,
+		action: plancheck.ResourceActionUpdate, checks: s.checks, expect: adjusted}
+	if s.nullShowsDiff {
+		apply.nonEmpty, apply.after = true, plancheck.ResourceActionUpdate
+	}
 	if !s.change() {
 		var steps []step
 		if ev, applied := r.evidence(r.off(), s.to); ev != nil {
@@ -387,18 +407,17 @@ func (r *runner) requestSteps() []step {
 				steps = append(steps, step{label: "remove the resource", toggle: on()})
 			}
 		}
-		return append(steps, step{label: "create with " + on().String(), toggle: on(), body: s.to, suffix: "2",
-			action: plancheck.ResourceActionCreate, checks: s.checks, expect: adjusted})
+		apply.label, apply.suffix, apply.action = "create with "+on().String(), "2", plancheck.ResourceActionCreate
+		return append(steps, apply)
 	}
-	steps := []step{r.create(on(), s.from)}
+	steps := r.setup()
 	if ev, applied := r.evidence(r.off(), s.to); ev != nil {
 		steps = append(steps, *ev)
 		if applied {
-			steps = append(steps, r.create(on(), s.from))
+			steps = append(steps, r.setup()...)
 		}
 	}
-	return append(steps, step{label: "update with " + on().String(), toggle: on(), body: s.to,
-		action: plancheck.ResourceActionUpdate, checks: s.checks, expect: adjusted})
+	return append(steps, apply)
 }
 
 // genuineChanges plan the script's changed body of each rule with t: a real

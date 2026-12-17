@@ -128,6 +128,12 @@ func (s Suite) problems() []string {
 			}
 			covered[cp][id] = true
 		}
+		if c.Script.nullShowsDiff && !slices.ContainsFunc(c.Rules, func(id string) bool {
+			info, ok := infos[id]
+			return ok && explicitNullAt(s.requestBody(c.Script.to), info.Path)
+		}) {
+			add("%s: NullShowsDiff needs to set a rule's property to null", prefix)
+		}
 		if c.Offline == OnlineCase {
 			if err := s.renders(c, version); err != nil {
 				add("%s: %v", prefix, err)
@@ -143,6 +149,9 @@ func (s Suite) problems() []string {
 		}
 	}
 	for _, problem := range s.acceptsProblems() {
+		add("%s", problem)
+	}
+	for _, problem := range s.nullProblems(registry) {
 		add("%s", problem)
 	}
 
@@ -241,6 +250,57 @@ func (s Suite) acceptsProblems() []string {
 	return problems
 }
 
+// nullProblems reports the request rules of the verified compiled plugins
+// that lack a live case setting their property, or omitting it, and a live
+// case setting it to an explicit null, unless WithoutNullCase waives the
+// latter; and the waivers that are not for such a rule, give no reason or
+// are stale.
+func (s Suite) nullProblems(registry *plugins.Registry) []string {
+	var problems []string
+	add := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
+	request := map[string]bool{}
+	for _, cp := range registry.Plugins() {
+		if !rangeVerified(cp) {
+			continue
+		}
+		for _, info := range cp.RuleInfos() {
+			if info.Effect != plugins.EffectRequest || request[info.ID] {
+				continue
+			}
+			request[info.ID] = true
+			var value, null bool
+			for _, c := range s.Cases {
+				if c.Offline != OnlineCase || !slices.Contains(c.Rules, info.ID) {
+					continue
+				}
+				if explicitNullAt(s.requestBody(c.Script.to), info.Path) {
+					null = true
+				} else {
+					value = true
+				}
+			}
+			_, waived := s.WithoutNullCase[info.ID]
+			switch {
+			case !value:
+				add("request rule %s has no live case that sets %s or omits it", info.ID, info.Path)
+			case null && waived:
+				add("WithoutNullCase waives the null case of rule %s, which has one; remove the waiver", info.ID)
+			case !null && !waived:
+				add("request rule %s has no live case that sets %s to an explicit null", info.ID, info.Path)
+			}
+		}
+	}
+	for _, id := range sortedKeys(s.WithoutNullCase) {
+		switch {
+		case !request[id]:
+			add("WithoutNullCase waives rule %s, which is not a request rule of the plugin", id)
+		case strings.TrimSpace(s.WithoutNullCase[id]) == "":
+			add("WithoutNullCase waives rule %s without a reason", id)
+		}
+	}
+	return problems
+}
+
 // rangeVerified reports whether a compiled plugin holds some version the
 // plugin is verified with.
 func rangeVerified(p *plugins.Plugin) bool {
@@ -262,7 +322,8 @@ func ruleInfos(p *plugins.Plugin) map[string]plugins.RuleInfo {
 	return out
 }
 
-// renders reports whether every step configuration of a live case renders.
+// renders reports whether every step configuration of a live case renders:
+// each body of the script, with the outputs of all its remote checks.
 func (s Suite) renders(c Case, version string) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -270,9 +331,15 @@ func (s Suite) renders(c Case, version string) (err error) {
 		}
 	}()
 	d := offlineData()
-	for _, body := range []M{c.Script.from, c.Script.to} {
+	script := c.Script
+	bodies := []M{script.from, script.through, script.to}
+	for _, id := range sortedKeys(script.changed) {
+		bodies = append(bodies, script.changed[id])
+	}
+	checks := slices.Concat(script.checks, script.throughChecks, script.evidence.checks)
+	for _, body := range bodies {
 		if body != nil {
-			s.config(d, configuration{version: version, toggle: on(), body: body, name: s.resourceName(d, c), more: c.extra(d, c.Script.checks)})
+			s.config(d, configuration{version: version, toggle: on(), body: body, name: s.resourceName(d, c), more: c.extra(d, checks)})
 		}
 	}
 	return nil

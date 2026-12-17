@@ -158,7 +158,7 @@ func ruleMutants(r plugins.Rules) []rulesMutant {
 		m := r
 		m.Requirements = slices.Clone(r.Requirements)
 		m.Requirements[i].Severity = flipSeverity(m.Requirements[i].Severity)
-		out = append(out, rulesMutant{label: fmt.Sprintf("Requirement %d with its severity flipped", i+1), rules: m})
+		out = append(out, rulesMutant{label: fmt.Sprintf("rule %s with its severity flipped", r.Requirements[i].RuleID()), rules: m})
 	}
 	for i, ret := range r.Retired {
 		m := r

@@ -60,6 +60,9 @@ func (rp *replay) unguarded() toggle {
 // when from is nil, or an update of from, created with every rule on, to to.
 type planRequest struct {
 	from, to map[string]any
+	// remote is the resource as Azure returns it before the plan; nil
+	// stands for from.
+	remote map[string]any
 	// noRemote plans without the remote values azapi_resource keeps, as for
 	// a resource created before the plugin kept them.
 	noRemote bool
@@ -69,11 +72,37 @@ type planRequest struct {
 	throughInvalid bool
 }
 
-// request returns the plan request of the case bodies from and to.
+// remoteBody returns the resource as Azure returns it before the plan.
+func (req planRequest) remoteBody() map[string]any {
+	if req.remote != nil {
+		return req.remote
+	}
+	return req.from
+}
+
+// planRequest returns the plan request of the case bodies from and to.
 func (rp *replay) planRequest(from, to M) planRequest {
 	req := planRequest{to: rp.s.doc(rp.c, to)}
 	if from != nil {
 		req.from = rp.s.doc(rp.c, from)
+	}
+	return req
+}
+
+// changeRequest returns the plan request of the case's change: from to to,
+// or, for a Through script, from the Through body, with the remote document
+// its checks describe.
+func (rp *replay) changeRequest() planRequest {
+	script := rp.c.Script
+	if script.through == nil {
+		return rp.planRequest(script.from, script.to)
+	}
+	req := rp.planRequest(script.through, script.to)
+	req.remote = plugins.Copy(req.from).(map[string]any)
+	for _, rc := range script.throughChecks {
+		if err := rc.apply(req.remote); err != nil {
+			rp.fail("the Through checks: %v", err)
+		}
 	}
 	return req
 }
@@ -92,12 +121,24 @@ func (rp *replay) info(id string) (plugins.RuleInfo, bool) {
 }
 
 // plan evaluates the case's change with the rules on and off, and checks
-// what every change script needs: from creates cleanly and to changes it.
+// what every change script needs: from creates cleanly, the update to a
+// Through body applies in place, and to changes the body.
 func (rp *replay) plan() (req planRequest, got, off evaluation) {
 	script := rp.c.Script
-	req = rp.planRequest(script.from, script.to)
+	req = rp.changeRequest()
 	if script.change() && rp.c.Offline == OnlineCase {
-		rp.clean("creating from", rp.evaluate(rp.on(), planRequest{to: req.from}))
+		created := rp.s.doc(rp.c, script.from)
+		rp.clean("creating from", rp.evaluate(rp.on(), planRequest{to: created}))
+		if script.through != nil {
+			e := rp.evaluate(rp.on(), planRequest{from: created, to: req.from})
+			rp.clean("updating to the Through body", e)
+			switch {
+			case !e.changed:
+				rp.fail("the Through body does not change from")
+			case len(e.replace) != 0:
+				rp.fail("updating to the Through body replaces: %s", listFindings(e.replace))
+			}
+		}
 	}
 	got = rp.evaluate(rp.on(), req)
 	off = rp.evaluate(rp.off(), req)
@@ -207,12 +248,74 @@ func (rp *replay) request() {
 		}
 	}
 	rp.clean("planning with "+rp.off().String(), off)
+	rp.requests(req, got, off)
 	if script.change() {
-		if err := rp.siblingChange(); err != nil {
+		if err := rp.siblingChange(req); err != nil {
 			rp.fail("%v", err)
 		}
 	}
 	rp.edges(req, got)
+}
+
+// requests checks what the two requests of a request case send at each
+// rule's path: with the case's rules off, the evidence request sends the
+// configured value, null included, or nothing when the configuration omits
+// it; with every rule on, the request carries the rule's edit, so a rule
+// that reports an edit it does not make fails.
+func (rp *replay) requests(req planRequest, got, off evaluation) {
+	for _, half := range []struct {
+		label string
+		e     evaluation
+	}{{"with " + rp.off().String(), off}, {"with every rule on", got}} {
+		if half.e.sent == nil {
+			rp.fail("%s, no request is sent", half.label)
+		}
+	}
+	for _, id := range rp.c.Rules {
+		info, ok := rp.info(id)
+		if !ok {
+			continue
+		}
+		if off.sent != nil {
+			if sent, want := valuesAt(off.sent, info.Path), valuesAt(req.to, info.Path); !sameJSON(sent, want) {
+				rp.fail("with %s, the request sends %s at %s, not the configured %s: the evidence is not about the configured value",
+					rp.off(), sentValues(sent), info.Path, sentValues(want))
+			}
+		}
+		if got.sent == nil {
+			continue
+		}
+		want, edit := rp.edited(req, info)
+		if sent := valuesAt(got.sent, info.Path); !sameJSON(sent, want) {
+			rp.fail("with every rule on, the request sends %s at %s, not %s: rule %s does not %s", sentValues(sent), info.Path, sentValues(want), id, edit)
+		}
+	}
+}
+
+// sentValues describes the values a request has at a rule path.
+func sentValues(values []any) string {
+	if len(values) == 0 {
+		return "nothing"
+	}
+	return jsonString(values)
+}
+
+// edited returns the values at the path of request rule info that its edit
+// leaves in the request of req, and the edit.
+func (rp *replay) edited(req planRequest, info plugins.RuleInfo) ([]any, string) {
+	switch info.Kind {
+	case plugins.KindOmitOnUpdate:
+		return nil, "omit it"
+	case plugins.KindClearOnRemove:
+		return []any{nil}, "send null"
+	case plugins.KindRequiredOnCreate:
+		for _, r := range rp.p.Rules.RequiredOnCreate {
+			if r.Path == info.Path {
+				return []any{r.Value}, "send its value"
+			}
+		}
+	}
+	return valuesAt(req.remoteBody(), info.Path), "resend the value Azure has"
 }
 
 func (rp *replay) drift() {
@@ -247,21 +350,40 @@ func (rp *replay) drift() {
 	}
 }
 
-// siblingChange reports an update that changes only the rules' properties:
-// the live case could not tell the update applied.
-func (rp *replay) siblingChange() error {
-	from, to := rp.s.doc(rp.c, rp.c.Script.from), rp.s.doc(rp.c, rp.c.Script.to)
+// siblingChange reports an update that changes no value from sets besides
+// the rules' properties: the live case could not tell the update applied.
+// A property only to sets does not count: once an applied evidence update
+// has written it, going back to from leaves Azure's value, and to plans no
+// update.
+func (rp *replay) siblingChange(req planRequest) error {
+	from, to := plugins.Copy(req.from).(map[string]any), plugins.Copy(req.to).(map[string]any)
 	for _, id := range rp.c.Rules {
 		if info, ok := rp.info(id); ok {
 			plugins.Delete(from, info.Path)
 			plugins.Delete(to, info.Path)
 		}
 	}
-	if reflect.DeepEqual(normalize(from), normalize(to)) {
-		return fmt.Errorf("to changes nothing besides the rules' properties; change a sibling property so the update shows")
+	if !changesSetValue(normalize(from), normalize(to)) {
+		return fmt.Errorf("to changes no value from sets besides the rules' properties; change a sibling property from sets so the update shows")
 	}
 	return nil
 }
+
+// changesSetValue reports whether to sets a value from sets to something else.
+func changesSetValue(from, to any) bool {
+	fm, ok := from.(map[string]any)
+	if !ok {
+		return to != nil && !reflect.DeepEqual(from, to)
+	}
+	tm, _ := to.(map[string]any)
+	for k, v := range fm {
+		if v != nil && tm[k] != nil && changesSetValue(v, tm[k]) {
+			return true
+		}
+	}
+	return false
+}
+
 func detailLine(f plugins.Finding) string {
 	return fmt.Sprintf("`%s` %s. %s", f.Path, f.Message, ruleMarker(f.Rule))
 }

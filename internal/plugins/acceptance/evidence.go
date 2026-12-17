@@ -303,6 +303,11 @@ func normalize(v any) any {
 	return out
 }
 
+// sameJSON reports whether a and b have the same JSON form.
+func sameJSON(a, b any) bool {
+	return reflect.DeepEqual(normalize(a), normalize(b))
+}
+
 func jsonString(v any) string {
 	b, err := json.Marshal(v)
 	if err != nil {

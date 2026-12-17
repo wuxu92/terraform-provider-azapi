@@ -121,6 +121,12 @@ type Suite struct {
 	// version and ignore_body_changes gate the plugin.
 	Gating M
 	Cases  []Case
+	// WithoutNullCase waives, by rule ID, the live case with an explicit
+	// null that every request rule needs, with the reason no live
+	// configuration can send it. An explicit null is how a configuration
+	// says it does not manage a property, and the rule's Evidence covers it:
+	// review every entry.
+	WithoutNullCase map[string]string
 
 	// plugin is the declaration resolve finds, or a mutant of it.
 	plugin plugins.Plugin

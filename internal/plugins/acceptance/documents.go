@@ -2,6 +2,7 @@ package acceptance
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/Azure/terraform-provider-azapi/internal/plugins"
@@ -44,6 +45,12 @@ func valuesAt(doc any, raw string) []any {
 		}
 	})
 	return out
+}
+
+// explicitNullAt reports whether doc has an explicit null at the rule path
+// raw.
+func explicitNullAt(doc any, raw string) bool {
+	return slices.Contains(valuesAt(doc, raw), nil)
 }
 
 // sameBesides reports whether a and b are the same documents but for the

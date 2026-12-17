@@ -1,8 +1,8 @@
 package acceptance
 
 import (
-	"reflect"
 	"slices"
+	"strings"
 
 	"github.com/Azure/terraform-provider-azapi/internal/plugins"
 )
@@ -10,7 +10,9 @@ import (
 // edges plans the generated edge variants of req, whose plan with every rule
 // on is got. The variants of a rule's value plan on past validation errors,
 // so that a property the schema requires is checked too, and set every
-// element of an array the rule's path goes through:
+// element of an array the rule's path goes through. For a request rule whose
+// path to has no value at, e.g. one that edits an omitted property, they set
+// it wherever its parent object is:
 //
 //   - each rule's value unknown until apply: the rule reports nothing and
 //     plans no request edit, as it cannot tell yet (it may plan a
@@ -20,6 +22,8 @@ import (
 //     configuration stops managing it; only a transition may warn, e.g. that
 //     Azure keeps the value. The request of a request rule is the same for
 //     null as for the value removed;
+//   - for a path that ends in [], each element of the array unknown, and
+//     each element null, which the rule treats as above;
 //   - an update without the remote values azapi_resource keeps, as for a
 //     resource created before the plugin: no finding, replacement or request
 //     edit the update with them does not have. A null prior without them
@@ -31,53 +35,14 @@ import (
 //     change, and neither does evaluate.
 func (rp *replay) edges(req planRequest, got evaluation) {
 	for _, id := range rp.c.Rules {
-		info, ok := rp.info(id)
-		if !ok || info.Path == "" {
-			continue
-		}
-		at := info.Path
-		if !slices.ContainsFunc(valuesAt(req.to, at), func(v any) bool { return v != nil && !plugins.IsUnknown(v) }) {
-			continue
-		}
-		variant := func(edit func(obj map[string]any, key string)) evaluation {
-			to := plugins.Copy(req.to).(map[string]any)
-			eachAt(to, at, func(obj map[string]any, key string) {
-				if _, ok := obj[key]; ok {
-					edit(obj, key)
-				}
-			})
-			return rp.evaluate(rp.on(), planRequest{from: req.from, to: to, throughInvalid: true})
-		}
-		unknown := variant(func(obj map[string]any, key string) { obj[key] = plugins.Unknown })
-		if fs := append(ruleFindings(unknown.findings, id), ruleFindings(unknown.edits, id)...); len(fs) != 0 {
-			rp.fail("with %s unknown until apply, rule %s reports %s", at, id, listFindings(fs))
-		}
-		var sent []map[string]any
-		for _, how := range []string{"removed from", "null in"} {
-			e := variant(func(obj map[string]any, key string) {
-				if how == "null in" {
-					obj[key] = nil
-				} else {
-					delete(obj, key)
-				}
-			})
-			fs := ruleFindings(e.findings, id)
-			if info.Kind == plugins.KindTransition {
-				fs = ruleFindings(e.errors(), id)
-			}
-			if fs = append(fs, ruleFindings(e.planReplace, id)...); len(fs) != 0 {
-				rp.fail("with %s %s to, rule %s reports %s", at, how, id, listFindings(fs))
-			}
-			sent = append(sent, e.sent)
-		}
-		if info.Effect == plugins.EffectRequest && !reflect.DeepEqual(normalize(sent[0]), normalize(sent[1])) {
-			rp.fail("with %s null in to, rule %s sends %s; with it removed, %s", at, id, jsonString(sent[1]), jsonString(sent[0]))
+		if info, ok := rp.info(id); ok && info.Path != "" {
+			rp.valueEdges(req, info)
 		}
 	}
 	if req.from == nil {
 		return
 	}
-	bare := rp.evaluate(rp.on(), planRequest{from: req.from, to: req.to, noRemote: true})
+	bare := rp.evaluate(rp.on(), planRequest{from: req.from, to: req.to, remote: req.remote, noRemote: true})
 	extras := map[string][]plugins.Finding{
 		"reports":  newFindings(bare.findings, got.findings),
 		"replaces": newFindings(bare.planReplace, got.planReplace),
@@ -101,6 +66,67 @@ func (rp *replay) edges(req planRequest, got evaluation) {
 	}
 	if len(same.planReplace) != 0 {
 		rp.fail("planning to again once applied replaces: %s", listFindings(same.planReplace))
+	}
+}
+
+// valueEdges plans the edge variants of the value of the rule info in req.to.
+func (rp *replay) valueEdges(req planRequest, info plugins.RuleInfo) {
+	id := info.ID
+	at, elements := strings.CutSuffix(info.Path, "[]")
+	set := slices.ContainsFunc(valuesAt(req.to, at), func(v any) bool { return v != nil && !plugins.IsUnknown(v) })
+	if !set && info.Effect != plugins.EffectRequest {
+		// The rule may report the omission itself, e.g. a requirement that
+		// the property be set.
+		return
+	}
+	plan := func(edit func(obj map[string]any, key string)) evaluation {
+		to := plugins.Copy(req.to).(map[string]any)
+		eachAt(to, at, edit)
+		return rp.evaluate(rp.on(), planRequest{from: req.from, to: to, remote: req.remote, throughInvalid: true})
+	}
+	// variant edits the values to has at the path, or with none, sets one
+	// wherever the parent object is.
+	variant := func(edit func(obj map[string]any, key string)) evaluation {
+		return plan(func(obj map[string]any, key string) {
+			if _, ok := obj[key]; ok || !set {
+				edit(obj, key)
+			}
+		})
+	}
+	// each sets every element of the arrays at the path to v.
+	each := func(v any) evaluation {
+		return plan(func(obj map[string]any, key string) {
+			list, _ := obj[key].([]any)
+			for i := range list {
+				list[i] = v
+			}
+		})
+	}
+	unknown := func(what string, e evaluation) {
+		if fs := append(ruleFindings(e.findings, id), ruleFindings(e.edits, id)...); len(fs) != 0 {
+			rp.fail("with %s unknown until apply, rule %s reports %s", what, id, listFindings(fs))
+		}
+	}
+	gone := func(what string, e evaluation) {
+		fs := ruleFindings(e.findings, id)
+		if info.Kind == plugins.KindTransition {
+			fs = ruleFindings(e.errors(), id)
+		}
+		if fs = append(fs, ruleFindings(e.planReplace, id)...); len(fs) != 0 {
+			rp.fail("with %s, rule %s reports %s", what, id, listFindings(fs))
+		}
+	}
+	unknown(at, variant(func(obj map[string]any, key string) { obj[key] = plugins.Unknown }))
+	removed := variant(func(obj map[string]any, key string) { delete(obj, key) })
+	null := variant(func(obj map[string]any, key string) { obj[key] = nil })
+	gone(at+" removed from to", removed)
+	gone(at+" null in to", null)
+	if info.Effect == plugins.EffectRequest && !sameJSON(removed.sent, null.sent) {
+		rp.fail("with %s null in to, rule %s sends %s; with it removed, %s", at, id, jsonString(null.sent), jsonString(removed.sent))
+	}
+	if elements && set {
+		unknown("each element of "+at, each(plugins.Unknown))
+		gone("each element of "+at+" null", each(nil))
 	}
 }
 
