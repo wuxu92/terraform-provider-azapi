@@ -285,11 +285,6 @@ func document(v any) any {
 	})
 }
 
-// deepCopy copies a JSON-shaped value.
-func deepCopy(v any) any {
-	return visit(v, func(leaf any) any { return leaf })
-}
-
 // withoutUnknown replaces Unknown values, which schema validation skips, by
 // null.
 func withoutUnknown(v any) any {

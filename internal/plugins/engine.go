@@ -201,7 +201,7 @@ func (p *Plugin) PlanDiff(d Diff) DiffResult {
 			if !known {
 				continue
 			}
-			finding := Finding{Rule: "force_new:" + raw, Path: raw, Message: "cannot be changed in place, so the resource must be replaced"}
+			finding := Finding{Rule: KindForceNew.id(raw), Path: raw, Message: "cannot be changed in place, so the resource must be replaced"}
 			if IsUnknown(planned) {
 				finding.Message = "may change, which requires replacing the resource"
 			} else if prior != nil && p.same(raw, planned, prior) {

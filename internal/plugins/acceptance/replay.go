@@ -286,7 +286,7 @@ func (rp *replay) edges(req planRequest, got evaluation) {
 			continue
 		}
 		variant := func(edit func(obj map[string]any, key string)) evaluation {
-			to := deepCopy(req.to).(map[string]any)
+			to := plugins.Copy(req.to).(map[string]any)
 			eachAt(to, at, func(obj map[string]any, key string) {
 				if _, ok := obj[key]; ok {
 					edit(obj, key)
@@ -459,7 +459,7 @@ func evaluate(p *plugins.Plugin, version string, with toggle, req planRequest, s
 	if update {
 		diff.Prior = req.from
 		if !req.noRemote {
-			diff.Remote = p.RemoteDocument(deepCopy(req.from))
+			diff.Remote = p.RemoteDocument(plugins.Copy(req.from))
 		}
 		if created := plugins.Activate(p, version, creator.policy(p.Type), plugins.ModeFull); created != nil {
 			owned = created.OwnedPaths(req.from)
@@ -478,10 +478,10 @@ func evaluate(p *plugins.Plugin, version string, with toggle, req planRequest, s
 			return e
 		}
 	}
-	e.edits = a.PlannedEdits(deepCopy(planned).(map[string]any), update, owned)
-	put := &plugins.Put{Body: deepCopy(planned).(map[string]any), Update: update, Owned: owned}
+	e.edits = a.PlannedEdits(plugins.Copy(planned).(map[string]any), update, owned)
+	put := &plugins.Put{Body: plugins.Copy(planned).(map[string]any), Update: update, Owned: owned}
 	if update && a.PutNeedsRemote(put.Body, owned) {
-		put.Remote = deepCopy(req.from).(map[string]any)
+		put.Remote = plugins.Copy(req.from).(map[string]any)
 	}
 	e.put = a.PreparePut(put)
 	e.sent = put.Body
@@ -530,7 +530,7 @@ func valuesAt(doc any, raw string) []any {
 // sameBesides reports whether a and b are the same documents but for the
 // values at the rule path raw.
 func sameBesides(a, b map[string]any, raw string) bool {
-	a, b = deepCopy(a).(map[string]any), deepCopy(b).(map[string]any)
+	a, b = plugins.Copy(a).(map[string]any), plugins.Copy(b).(map[string]any)
 	for _, doc := range []map[string]any{a, b} {
 		eachAt(doc, raw, func(obj map[string]any, key string) { delete(obj, key) })
 	}
@@ -565,7 +565,7 @@ func schemaFindings(def *aztypes.ResourceType, doc map[string]any) []plugins.Fin
 // with.
 func (rp *replay) drifts(with toggle, written, body M, remote []RemoteCheck) (bool, error) {
 	config := rp.s.requestBody(body)
-	returned := deepCopy(config).(map[string]any)
+	returned := plugins.Copy(config).(map[string]any)
 	if written != nil {
 		returned = rp.s.requestBody(written)
 	}
@@ -583,7 +583,7 @@ func (rp *replay) drifts(with toggle, written, body M, remote []RemoteCheck) (bo
 			option.ListUniqueIdProperty = keys
 		}
 	}
-	got := utils.UpdateObject(deepCopy(config), returned, option)
+	got := utils.UpdateObject(plugins.Copy(config), returned, option)
 	return !reflect.DeepEqual(normalize(got), normalize(config)), nil
 }
 

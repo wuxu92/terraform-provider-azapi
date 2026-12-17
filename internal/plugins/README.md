@@ -41,7 +41,7 @@ Findings at `name`, `location`, `type` and `resource_plugin` are attached to tho
 | `equivalence.go` | `Equivalence` and the built-in equivalences |
 | `engine.go` | `Validate`, `PlanDiff`, `RemoteDocument`, `Equivalent`, `ListKeys`, `Diff`, `DiffResult`, `Finding`, `Severity`, `Unknown`, `Hidden` |
 | `path.go` | ARM JSON path syntax and `Value(doc, path)` |
-| `values.go` | Document helpers for `CustomizeDiff`: `String`, `IsUnknownAt`, `Findingf`, `Set`, `SetIfAbsent`, `Delete` |
+| `values.go` | Document helpers for `CustomizeDiff`: `String`, `IsUnknownAt`, `Findingf`, `Set`, `SetIfAbsent`, `Delete`, `Copy` |
 | `resolve.go` | `Resolve`: checks rules against one bicep definition |
 | `acceptance/` | The acceptance-test framework: `Suite`, `Case`, the `Script` builders, `Evidence`, `Run` (live) and `RequireCoverage` (offline gate). Test-only; the provider must not import it |
 | `catalog/` | `Registry`, which collects the plugins of every service; `RulesMarkdown`, the generated rule reference; the resolve-gate, docs and acceptance-registration tests |
