@@ -9,7 +9,7 @@ ENHANCEMENTS:
 - `azapi_resource`: Add an advisory resource plugin for `Microsoft.Authorization/roleAssignments` (API versions 2020-04-01-preview and later).
 - `azapi_resource`: Add a resource plugin for `Microsoft.KeyVault/vaults/accessPolicies` that fails the plan: the API has no GET for the type, so `azapi_resource` would retry reading it after the PUT until the create timeout. Set the access policies in `properties.accessPolicies` of the `Microsoft.KeyVault/vaults` resource instead.
 - `azapi_resource`: Add an advisory resource plugin for `Microsoft.Network/expressRouteCircuits` (API versions 2018-08-01 and later).
-- `azapi_resource`: Add an advisory resource plugin for `Microsoft.FileShares/fileShares` (API versions 2026-06-01 and later).
+- `azapi_resource`: Add a resource plugin for `Microsoft.FileShares/fileShares` (API versions 2026-06-01 and later, enforced through 2026-06-01).
 
 ## v2.14.0
 
