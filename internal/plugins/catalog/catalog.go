@@ -4,6 +4,7 @@ package catalog
 import (
 	"github.com/Azure/terraform-provider-azapi/internal/plugins"
 	"github.com/Azure/terraform-provider-azapi/internal/plugins/services/authorization"
+	"github.com/Azure/terraform-provider-azapi/internal/plugins/services/fileshares"
 	"github.com/Azure/terraform-provider-azapi/internal/plugins/services/keyvault"
 	"github.com/Azure/terraform-provider-azapi/internal/plugins/services/network"
 	"github.com/Azure/terraform-provider-azapi/internal/plugins/services/storage"
@@ -20,6 +21,7 @@ type Service struct {
 // Services lists every service package. Adding a service is one entry here.
 var Services = []Service{
 	{Name: "authorization", Plugins: authorization.Plugins()},
+	{Name: "fileshares", Plugins: fileshares.Plugins()},
 	{Name: "keyvault", Plugins: keyvault.Plugins()},
 	{Name: "network", Plugins: network.Plugins()},
 	{Name: "storage", Plugins: storage.Plugins()},

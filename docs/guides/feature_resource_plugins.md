@@ -135,6 +135,20 @@ Drift:
 
 - `properties.principalId` is compared case-insensitively.
 
+### Microsoft.FileShares/fileShares (API versions 2026-06-01 and later, advisory)
+
+Validation:
+
+- `properties.provisionedStorageGiB`: at least 32.
+- `properties.publicAccessProperties.allowedSubnets`: each element is a subnet resource ID.
+
+Plan-time checks:
+
+- On update, `properties.provisionedStorageGiB` must be greater than 32 when `properties.provisionedIOPerSec` is at least 102400 or `properties.provisionedThroughputMiBPerSec` is at least 10340.
+- `properties`, `properties.protocol` and `properties.provisionedStorageGiB` cannot be removed once set.
+- Warning: decreasing `properties.provisionedStorageGiB` from 64 to 32, `properties.provisionedIOPerSec` from 6000 to 3000 or `properties.provisionedThroughputMiBPerSec` from 200 to 100 is accepted but not applied in place.
+- When the configuration omits them, `properties.mediaTier` is taken to be `SSD`, `properties.redundancy` `Local`, `properties.publicNetworkAccess` `Enabled`, `properties.publicAccessProperties.allowedSubnets` empty, and `properties.nfsProtocolProperties` `encryptionInTransitRequired` `Enabled` and `rootSquash` `NoRootSquash`, as Azure assumes.
+
 ### Microsoft.KeyVault/vaults (API versions 2019-09-01 and later, enforced through 2025-05-01)
 
 Validation:
@@ -310,6 +324,22 @@ API versions 2020-04-01-preview and later, previews included. Advisory: errors a
 | `clear_on_remove:properties.condition` | request | `properties.condition` | removing it from the configuration sends null to clear it |
 | `clear_on_remove:properties.conditionVersion` | request | `properties.conditionVersion` | removing it from the configuration sends null to clear it |
 | `equivalent:properties.principalId` | drift | `properties.principalId` | a remote value written differently counts as the configured value |
+
+### Microsoft.FileShares/fileShares
+
+API versions 2026-06-01 and later, stable only. Advisory: errors are reported as warnings, and replacement, request and drift rules do not run.
+
+| Rule ID | Effect | Path | Rule |
+|---|---|---|---|
+| `validate:properties.provisionedStorageGiB` | diagnostics | `properties.provisionedStorageGiB` | is validated |
+| `validate:properties.publicAccessProperties.allowedSubnets[]` | diagnostics | `properties.publicAccessProperties.allowedSubnets[]` | is validated |
+| `requirement:properties.provisionedStorageGiB:iops-max-depends-on-storage` | diagnostics | `properties.provisionedStorageGiB` | error: must be greater than 32 when `properties.provisionedIOPerSec` is at least 102400 |
+| `requirement:properties.provisionedStorageGiB:throughput-max-depends-on-storage` | diagnostics | `properties.provisionedStorageGiB` | error: must be greater than 32 when `properties.provisionedThroughputMiBPerSec` is at least 10340 |
+| `transition:properties` | diagnostics | `properties` | cannot be removed once set |
+| `transition:properties.protocol` | diagnostics | `properties.protocol` | cannot be removed once set |
+| `transition:properties.provisionedIOPerSec` | diagnostics | `properties.provisionedIOPerSec` | is accepted but not applied in place |
+| `transition:properties.provisionedStorageGiB` | diagnostics | `properties.provisionedStorageGiB` | is accepted but not applied in place; cannot be removed once set |
+| `transition:properties.provisionedThroughputMiBPerSec` | diagnostics | `properties.provisionedThroughputMiBPerSec` | is accepted but not applied in place |
 
 ### Microsoft.KeyVault/vaults
 
