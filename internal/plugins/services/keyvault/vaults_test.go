@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/Azure/terraform-provider-azapi/internal/plugins/acceptance"
-	"github.com/Azure/terraform-provider-azapi/internal/plugins/services/keyvault"
 )
 
 type M = acceptance.M
@@ -38,6 +37,35 @@ func vault(set M) M {
 // policy is an access policy for the test client.
 func policy(permissions M) M {
 	return M{"tenantId": tenantID, "objectId": objectID, "permissions": permissions}
+}
+
+// networkAcls is a vault with network ACLs written differently from what
+// Azure returns, set applied.
+func networkAcls(set M) M {
+	out := M{
+		"defaultAction": "deny",
+		"bypass":        "azureservices",
+		"ipRules":       []any{M{"value": "203.0.113.4"}, M{"value": "198.51.100.0/24"}},
+	}
+	for k, v := range set {
+		out[k] = v
+	}
+	return vault(M{"networkAcls": out})
+}
+
+// permissions is a vault with an access policy whose permissions are written
+// differently from what Azure returns, set applied.
+func permissions(set M) M {
+	out := M{
+		"keys":         []any{"list", "get"},
+		"secrets":      []any{"list", "get"},
+		"certificates": []any{"list", "get"},
+		"storage":      []any{"list", "get"},
+	}
+	for k, v := range set {
+		out[k] = v
+	}
+	return vault(M{"accessPolicies": []any{policy(out)}})
 }
 
 func acls(set M) M {
@@ -79,7 +107,7 @@ resource "azapi_resource" "vnet" {
 
 func vaultsSuite() acceptance.Suite {
 	return acceptance.Suite{
-		Plugin:  keyvault.Vaults(),
+		Type:    "Microsoft.KeyVault/vaults",
 		Fixture: acceptance.Fixture{Location: true},
 		Gating:  vault(M{"enablePurgeProtection": false}),
 		Cases: []acceptance.Case{
@@ -200,9 +228,14 @@ func vaultsSuite() acceptance.Suite {
 				Name: "updatePreservesAccessPolicies", Rules: []string{"preserve_children:properties.accessPolicies"},
 				Script: acceptance.Preserves(
 					vault(M{"accessPolicies": []any{policy(M{"keys": []any{"Get"}})}}),
-					vault(M{"accessPolicies": nil, "enabledForDeployment": true}),
+					// Azure ignores an update sent with createMode recover, so
+					// enabledForDeployment shows the update omits it.
+					vault(M{"accessPolicies": nil, "enabledForDeployment": true, "createMode": "recover"}),
 					acceptance.AzureRejects(`The parameter accessPolicies is not specified`),
 					acceptance.RemoteLen("properties.accessPolicies", 1),
+					acceptance.Remote("properties.accessPolicies[0].tenantId", tenantID),
+					acceptance.Remote("properties.accessPolicies[0].objectId", objectID),
+					acceptance.Remote("properties.accessPolicies[0].permissions", M{"keys": []any{"Get"}}),
 					acceptance.Remote("properties.enabledForDeployment", true),
 				),
 			},
@@ -220,7 +253,7 @@ func vaultsSuite() acceptance.Suite {
 				// "Standard" stays "Standard".
 				Name: "skuNameCasing", Rules: []string{"equivalent:properties.sku.name"},
 				Script: acceptance.NoDiff(vault(M{"sku": M{"family": "A", "name": "Standard"}}), vault(nil),
-					vault(M{"sku": M{"family": "A", "name": "premium"}}),
+					acceptance.Changes{"equivalent:properties.sku.name": vault(M{"sku": M{"family": "A", "name": "premium"}})},
 					acceptance.Remote("properties.sku.name", "Standard")),
 			},
 			{
@@ -231,16 +264,12 @@ func vaultsSuite() acceptance.Suite {
 					"equivalent:properties.networkAcls.ipRules[].value",
 				},
 				Script: acceptance.NoDrift(
-					vault(M{"networkAcls": M{
-						"defaultAction": "deny",
-						"bypass":        "azureservices",
-						"ipRules":       []any{M{"value": "203.0.113.4"}, M{"value": "198.51.100.0/24"}},
-					}}),
-					vault(M{"networkAcls": M{
-						"defaultAction": "allow",
-						"bypass":        "none",
-						"ipRules":       []any{M{"value": "203.0.113.5"}, M{"value": "198.51.100.0/24"}},
-					}}),
+					networkAcls(nil),
+					acceptance.Changes{
+						"equivalent:properties.networkAcls.defaultAction":   networkAcls(M{"defaultAction": "allow"}),
+						"equivalent:properties.networkAcls.bypass":          networkAcls(M{"bypass": "none"}),
+						"equivalent:properties.networkAcls.ipRules[].value": networkAcls(M{"ipRules": []any{M{"value": "203.0.113.5"}, M{"value": "198.51.100.0/24"}}}),
+					},
 					acceptance.Remote("properties.networkAcls.defaultAction", "Deny"),
 					acceptance.Remote("properties.networkAcls.bypass", "AzureServices"),
 					acceptance.Remote("properties.networkAcls.ipRules", []any{M{"value": "203.0.113.4/32"}, M{"value": "198.51.100.0/24"}}),
@@ -253,7 +282,7 @@ func vaultsSuite() acceptance.Suite {
 				Script: acceptance.NoDiff(
 					vault(M{"networkAcls": acls(M{"ipRules": []any{M{"value": "203.0.113.4/32"}, M{"value": "198.51.100.0/24"}}})}),
 					vault(M{"networkAcls": acls(M{"ipRules": []any{M{"value": "198.51.100.0/24"}, M{"value": "203.0.113.4/32"}}})}),
-					vault(M{"networkAcls": acls(M{"ipRules": []any{M{"value": "198.51.100.0/24"}, M{"value": "203.0.113.5/32"}}})}),
+					acceptance.Changes{"list_keys:properties.networkAcls.ipRules": vault(M{"networkAcls": acls(M{"ipRules": []any{M{"value": "198.51.100.0/24"}, M{"value": "203.0.113.5/32"}}})})},
 					acceptance.Remote("properties.networkAcls.ipRules", []any{M{"value": "203.0.113.4/32"}, M{"value": "198.51.100.0/24"}}),
 				),
 			},
@@ -263,7 +292,7 @@ func vaultsSuite() acceptance.Suite {
 				Rules:    []string{"equivalent:properties.networkAcls.virtualNetworkRules[].id"},
 				Script: acceptance.NoDrift(
 					vault(M{"networkAcls": acls(M{"virtualNetworkRules": []any{subnetRule("upper", 0)}})}),
-					vault(M{"networkAcls": acls(M{"virtualNetworkRules": []any{subnetRule("upper", 1)}})}),
+					acceptance.Changes{"equivalent:properties.networkAcls.virtualNetworkRules[].id": vault(M{"networkAcls": acls(M{"virtualNetworkRules": []any{subnetRule("upper", 1)}})})},
 					acceptance.Remote("properties.networkAcls.virtualNetworkRules", []any{subnetRule("lower", 0)}),
 				),
 			},
@@ -274,7 +303,7 @@ func vaultsSuite() acceptance.Suite {
 				Script: acceptance.NoDiff(
 					vault(M{"networkAcls": acls(M{"virtualNetworkRules": []any{subnetRule("lower", 0), subnetRule("lower", 1)}})}),
 					vault(M{"networkAcls": acls(M{"virtualNetworkRules": []any{subnetRule("lower", 1), subnetRule("lower", 0)}})}),
-					vault(M{"networkAcls": acls(M{"virtualNetworkRules": []any{subnetRule("lower", 1)}})}),
+					acceptance.Changes{"list_keys:properties.networkAcls.virtualNetworkRules": vault(M{"networkAcls": acls(M{"virtualNetworkRules": []any{subnetRule("lower", 1)}})})},
 					acceptance.Remote("properties.networkAcls.virtualNetworkRules", []any{subnetRule("lower", 0), subnetRule("lower", 1)}),
 				),
 			},
@@ -294,18 +323,13 @@ func vaultsSuite() acceptance.Suite {
 						"certificates": []any{"Get", "List"},
 						"storage":      []any{"Get", "List"},
 					})}}),
-					vault(M{"accessPolicies": []any{policy(M{
-						"keys":         []any{"list", "get"},
-						"secrets":      []any{"list", "get"},
-						"certificates": []any{"list", "get"},
-						"storage":      []any{"list", "get"},
-					})}}),
-					vault(M{"accessPolicies": []any{policy(M{
-						"keys":         []any{"get"},
-						"secrets":      []any{"get"},
-						"certificates": []any{"get"},
-						"storage":      []any{"get"},
-					})}}),
+					permissions(nil),
+					acceptance.Changes{
+						"equivalent:properties.accessPolicies[].permissions.keys":         permissions(M{"keys": []any{"get"}}),
+						"equivalent:properties.accessPolicies[].permissions.secrets":      permissions(M{"secrets": []any{"get"}}),
+						"equivalent:properties.accessPolicies[].permissions.certificates": permissions(M{"certificates": []any{"get"}}),
+						"equivalent:properties.accessPolicies[].permissions.storage":      permissions(M{"storage": []any{"get"}}),
+					},
 					acceptance.Remote("properties.accessPolicies[0].permissions.keys", []any{"Get", "List"}),
 					acceptance.Remote("properties.accessPolicies[0].permissions.storage", []any{"Get", "List"}),
 				),

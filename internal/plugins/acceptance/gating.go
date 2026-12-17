@@ -54,7 +54,7 @@ func (gv gatingVariant) planned(s Suite) M {
 // gatingVariants are the variants for the suite's plugin. The registry is
 // the suite's: a variant whose API version no plugin covers gates out.
 func (s Suite) gatingVariants(r *plugins.Registry) []gatingVariant {
-	through := s.Plugin.VerifiedThrough
+	through := s.plugin.VerifiedThrough
 	unknownRule := ruleOff(gatingRule)
 	unknownRule.mode = ""
 	noEffects := on()
@@ -65,7 +65,7 @@ func (s Suite) gatingVariants(r *plugins.Registry) []gatingVariant {
 		{label: "resource_plugin inherited", toggle: toggle{}, outcome: reportsError},
 		{label: "an unknown disabled rule", toggle: unknownRule, outcome: failsPolicy},
 	}
-	p := r.Lookup(s.Plugin.Type, through)
+	p := r.Lookup(s.plugin.Type, through)
 	effects := p != nil && slices.ContainsFunc(p.RuleInfos(), func(info plugins.RuleInfo) bool {
 		return info.Effect != plugins.EffectDiagnostics
 	})
@@ -87,7 +87,7 @@ func (s Suite) gatingVariants(r *plugins.Registry) []gatingVariant {
 	}
 	if v := s.previewVersion(); v != "" {
 		gv := gatingVariant{label: "preview API version " + v, toggle: on(), version: v, outcome: gatesOut}
-		if cp := r.Lookup(s.Plugin.Type, v); cp != nil {
+		if cp := r.Lookup(s.plugin.Type, v); cp != nil {
 			gv.outcome = reportsUnverified
 			if cp.Verified(v) {
 				gv.outcome = reportsError
@@ -102,7 +102,7 @@ func (s Suite) gatingVariants(r *plugins.Registry) []gatingVariant {
 // of its own: a body that creates without errors.
 func (s Suite) validBody() M {
 	for _, c := range s.Cases {
-		if c.Offline == OnlineCase && c.Script.change() && c.Template == nil && c.ResourceName == "" && c.Version == "" {
+		if c.Offline == OnlineCase && c.Script.change() && c.Template == nil && c.ResourceName == "" {
 			return c.Script.from
 		}
 	}
@@ -114,8 +114,8 @@ func (s Suite) validBody() M {
 // covers, or "".
 func (s Suite) laterVersion(r *plugins.Registry) string {
 	var out string
-	for _, v := range azure.GetApiVersions(s.Plugin.Type) {
-		if plugins.IsPrerelease(v) || v <= s.Plugin.VerifiedThrough || r.Lookup(s.Plugin.Type, v) == nil {
+	for _, v := range azure.GetApiVersions(s.plugin.Type) {
+		if plugins.IsPrerelease(v) || v <= s.plugin.VerifiedThrough || r.Lookup(s.plugin.Type, v) == nil {
 			continue
 		}
 		if out == "" || v < out {
@@ -130,8 +130,8 @@ func (s Suite) laterVersion(r *plugins.Registry) string {
 // with Previews.
 func (s Suite) previewVersion() string {
 	var out string
-	for _, v := range azure.GetApiVersions(s.Plugin.Type) {
-		if plugins.IsPrerelease(v) && s.Plugin.Versions.Contains(v) && v > out {
+	for _, v := range azure.GetApiVersions(s.plugin.Type) {
+		if plugins.IsPrerelease(v) && s.plugin.Versions.Contains(v) && v > out {
 			out = v
 		}
 	}
@@ -142,7 +142,7 @@ func (s Suite) previewVersion() string {
 // Gating under every gating variant, and "ignoreBodyChanges" checks that a
 // change of an ignored path triggers no rule.
 func (s Suite) gatingCases() []liveCase {
-	r, err := plugins.NewRegistry(s.Plugin)
+	r, err := plugins.NewRegistry(s.plugin)
 	if err != nil {
 		return nil
 	}
@@ -155,7 +155,7 @@ func (s Suite) gatingCases() []liveCase {
 
 func (s Suite) policySteps(r *plugins.Registry) []step {
 	var ids []string
-	if p := r.Lookup(s.Plugin.Type, s.Plugin.VerifiedThrough); p != nil {
+	if p := r.Lookup(s.plugin.Type, s.plugin.VerifiedThrough); p != nil {
 		for _, info := range p.RuleInfos() {
 			ids = append(ids, info.ID)
 		}
@@ -187,8 +187,8 @@ func (s Suite) policySteps(r *plugins.Registry) []step {
 // gatingErrors are the IDs of the rules that report an error for Gating
 // under gv, offline.
 func (s Suite) gatingErrors(r *plugins.Registry, gv gatingVariant) []string {
-	version := cmp.Or(gv.version, s.Plugin.VerifiedThrough)
-	p := r.Lookup(s.Plugin.Type, version)
+	version := cmp.Or(gv.version, s.plugin.VerifiedThrough)
+	p := r.Lookup(s.plugin.Type, version)
 	if p == nil {
 		return nil
 	}
@@ -208,20 +208,20 @@ func (s Suite) replayGating(r *plugins.Registry) []string {
 	add := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
 	for _, gv := range s.gatingVariants(r) {
 		doc := s.doc(Case{}, gv.planned(s))
-		version := cmp.Or(gv.version, s.Plugin.VerifiedThrough)
-		def, _ := azure.GetResourceDefinition(s.Plugin.Type, version)
+		version := cmp.Or(gv.version, s.plugin.VerifiedThrough)
+		def, _ := azure.GetResourceDefinition(s.plugin.Type, version)
 		if errs := schemaFindings(def, doc); len(errs) != 0 {
 			add("with %s: the body fails the embedded schema: %s", gv.label, listFindings(errs))
 		}
 		if gv.outcome == failsPolicy {
-			errs := gv.toggle.policy(s.Plugin.Type).Validate(r)
+			errs := gv.toggle.policy(s.plugin.Type).Validate(r)
 			if !slices.ContainsFunc(errs, func(err error) bool { return strings.Contains(err.Error(), policyError) }) {
 				add("with %s: the policy validates", gv.label)
 			}
 			continue
 		}
 		var e evaluation
-		if p := r.Lookup(s.Plugin.Type, version); p != nil {
+		if p := r.Lookup(s.plugin.Type, version); p != nil {
 			e = evaluate(p, version, gv.toggle, planRequest{to: doc}, true, on())
 		}
 		errs := slices.DeleteFunc(e.errors(), func(f plugins.Finding) bool { return f.Rule == "" })
@@ -248,11 +248,11 @@ func (s Suite) replayGating(r *plugins.Registry) []string {
 		}
 	}
 	if c, ignored, ok := s.ignoreCase(); ok {
-		p := r.Lookup(s.Plugin.Type, s.version(c))
+		p := r.Lookup(s.plugin.Type, s.version())
 		req := planRequest{from: s.doc(c, c.Script.from), to: s.doc(c, c.Script.to)}
 		with := on()
 		with.ignore = ignored
-		e := evaluate(p, s.version(c), with, req, true, with)
+		e := evaluate(p, s.version(), with, req, true, with)
 		if fs := slices.DeleteFunc(slices.Clone(e.findings), func(f plugins.Finding) bool { return !slices.Contains(c.Rules, f.Rule) }); len(fs) != 0 {
 			add("ignoreBodyChanges: with %v ignored, case %q still reports %s", ignored, c.Name, listFindings(fs))
 		}
@@ -267,7 +267,7 @@ func (s Suite) replayGating(r *plugins.Registry) []string {
 // can hide: a RejectsChange or ReplacesOnChange case whose to differs from
 // from only at the rules' paths, and those paths.
 func (s Suite) ignoreCase() (Case, []string, bool) {
-	r, err := plugins.NewRegistry(s.Plugin)
+	r, err := plugins.NewRegistry(s.plugin)
 	if err != nil {
 		return Case{}, nil, false
 	}
@@ -275,7 +275,7 @@ func (s Suite) ignoreCase() (Case, []string, bool) {
 		if c.Offline != OnlineCase || c.Expensive || (c.Script.kind != rejectsChange && c.Script.kind != replacesOnChange) {
 			continue
 		}
-		p := r.Lookup(s.Plugin.Type, s.version(c))
+		p := r.Lookup(s.plugin.Type, s.version())
 		if p == nil {
 			continue
 		}
@@ -289,7 +289,7 @@ func (s Suite) ignoreCase() (Case, []string, bool) {
 			}
 			paths = append(paths, at)
 		}
-		if len(paths) != 0 && reflect.DeepEqual(normalize(from), normalize(withoutIgnoredPaths(to, from, paths))) {
+		if len(paths) != 0 && reflect.DeepEqual(normalize(from), normalize(plugins.WithoutIgnoredPaths(to, from, paths))) {
 			return c, paths, true
 		}
 	}

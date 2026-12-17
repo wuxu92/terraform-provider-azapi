@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"github.com/Azure/terraform-provider-azapi/internal/plugins/acceptance"
-	"github.com/Azure/terraform-provider-azapi/internal/plugins/services/keyvault"
 )
 
 // accessPoliciesTemplate declares the vault the access policies belong to.
@@ -29,7 +28,7 @@ resource "azapi_resource" "vault" {
 
 func accessPoliciesSuite() acceptance.Suite {
 	return acceptance.Suite{
-		Plugin: keyvault.AccessPolicies(),
+		Type: "Microsoft.KeyVault/vaults/accessPolicies",
 		Fixture: acceptance.Fixture{
 			Name:     func(acceptance.Data) string { return "add" },
 			Parent:   func(acceptance.Data) string { return "azapi_resource.vault.id" },

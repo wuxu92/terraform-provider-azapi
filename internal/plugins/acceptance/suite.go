@@ -27,6 +27,7 @@ import (
 
 	"github.com/Azure/terraform-provider-azapi/internal/acceptance"
 	"github.com/Azure/terraform-provider-azapi/internal/plugins"
+	"github.com/Azure/terraform-provider-azapi/internal/plugins/catalog"
 )
 
 // M is an ARM document or a part of one, in its encoding/json shape: the
@@ -98,15 +99,46 @@ type Fixture struct {
 
 // Suite holds the cases for the plugin of one ARM type.
 type Suite struct {
-	// Plugin is the declaration the cases exercise, e.g. keyvault.Vaults().
-	// The cases use its VerifiedThrough API version unless they set Version.
-	Plugin  plugins.Plugin
-	Fixture Fixture
+	// Type is the ARM type of the plugin the cases exercise, e.g.
+	// "Microsoft.KeyVault/vaults". The plugin is the declaration
+	// catalog.Services registers for it, so the cases test what the provider
+	// ships. The cases use its VerifiedThrough API version.
+	Type string
+	// Versions picks the declaration when the catalog declares several
+	// plugins for Type; the zero value requires exactly one.
+	Versions plugins.VersionRange
+	Fixture  Fixture
 	// Gating is a body with a diagnostics error, for the generated gating
 	// cases that check how the provider policy, resource_plugin, the API
 	// version and ignore_body_changes gate the plugin.
 	Gating M
 	Cases  []Case
+
+	// plugin is the declaration resolve finds, or a mutant of it.
+	plugin plugins.Plugin
+}
+
+// resolve returns s with the declaration the catalog registers for its type.
+func (s Suite) resolve() (Suite, error) {
+	var found []plugins.Plugin
+	for _, svc := range catalog.Services {
+		for _, p := range svc.Plugins {
+			if strings.EqualFold(p.Type, s.Type) && (s.Versions == plugins.VersionRange{} || p.Versions == s.Versions) {
+				found = append(found, p)
+			}
+		}
+	}
+	switch len(found) {
+	case 0:
+		if s.Versions != (plugins.VersionRange{}) {
+			return s, fmt.Errorf("the catalog declares no plugin for %s %s", s.Type, s.Versions)
+		}
+		return s, fmt.Errorf("the catalog declares no plugin for %s", s.Type)
+	case 1:
+		s.plugin = found[0]
+		return s, nil
+	}
+	return s, fmt.Errorf("the catalog declares %d plugins for %s: set Versions", len(found), s.Type)
 }
 
 // Case exercises some rules of a plugin.
@@ -116,9 +148,6 @@ type Case struct {
 	// Rules are the IDs of the rules the case exercises. The off-half
 	// disables them.
 	Rules []string
-	// Version overrides the plugin's VerifiedThrough, for rules of a
-	// Versioned set whose versions end before it.
-	Version string
 	// ResourceName overrides the fixture's resource name, for rules on the
 	// name; "{rand}" is replaced by the test's random string.
 	ResourceName string
@@ -188,24 +217,25 @@ func (c Case) extra(d Data, checks []RemoteCheck) string {
 }
 
 func (s Suite) armType() string {
-	return s.Plugin.Type
+	return s.plugin.Type
 }
 
-func (s Suite) version(c Case) string {
-	if c.Version != "" {
-		return c.Version
-	}
-	return s.Plugin.VerifiedThrough
+// version is the API version of the cases.
+func (s Suite) version() string {
+	return s.plugin.VerifiedThrough
 }
 
-// tier names the subtest group a case runs in.
+// tier names the subtest group a case runs in. A "plan" case leaves no
+// resource of the suite's type: it plans, and Azure rejects the request its
+// off-half sends. It still creates the resource group and the resources of
+// the templates, e.g. a vault for a customer-managed key.
 func (c Case) tier() string {
 	switch {
 	case c.Offline != OnlineCase:
 		return "offline"
 	case c.Expensive:
 		return "expensive"
-	case !c.Script.applies():
+	case !c.Script.createsResource():
 		return "plan"
 	}
 	return "lifecycle"

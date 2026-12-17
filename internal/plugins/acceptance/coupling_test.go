@@ -24,36 +24,11 @@ func TestCoupling(t *testing.T) {
 	const typ = "Microsoft.Test/things"
 	r, err := plugins.NewRegistry(plugins.Plugin{
 		Type: typ, Versions: plugins.From("2020-01-01"), Enforce: true, VerifiedThrough: "2025-01-01",
-		Rules: plugins.Rules{
-			ForceNew:         []string{"properties.k"},
-			Transitions:      map[string][]plugins.Transition{"properties.f": plugins.Immutable("m")},
-			PreserveChildren: []plugins.RequestRule{{Path: "properties.j", Evidence: "e"}},
-			ResendImmutable:  []plugins.RequestRule{{Path: "properties.k", Evidence: "e"}},
-			OmitOnUpdate:     []plugins.RequestRule{{Path: "properties.n", Evidence: "e"}},
-			ClearOnRemove:    []plugins.RequestRule{{Path: "properties.o", Evidence: "e"}},
-			RequiredOnCreate: []plugins.RequiredValue{{Path: "properties.i", Value: "x", Evidence: "e", Upstream: "u"}},
-		},
+		Rules: plugins.Rules{ForceNew: []string{"properties.k"}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	var ids []string
-	for _, info := range r.Lookup(typ, "2025-01-01").RuleInfos() {
-		ids = append(ids, info.ID)
-	}
-	for prefix, at := range map[string]string{
-		prefixTransition:       "properties.f",
-		prefixPreserveChildren: "properties.j",
-		prefixResendImmutable:  "properties.k",
-		prefixOmitOnUpdate:     "properties.n",
-		prefixClearOnRemove:    "properties.o",
-		prefixRequiredOnCreate: "properties.i",
-	} {
-		if !slices.Contains(ids, prefix+at) {
-			t.Errorf("no rule has ID %q; rule IDs: %v", prefix+at, ids)
-		}
-	}
-
 	errs := ruleOff("no-such-rule").policy(typ).Validate(r)
 	if !slices.ContainsFunc(errs, func(err error) bool { return strings.Contains(err.Error(), policyError) }) {
 		t.Errorf("no policy error for an unknown disabled rule contains %q: %v", policyError, errs)

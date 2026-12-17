@@ -5,7 +5,6 @@ import (
 
 	"github.com/Azure/terraform-provider-azapi/internal/plugins"
 	"github.com/Azure/terraform-provider-azapi/internal/plugins/acceptance"
-	"github.com/Azure/terraform-provider-azapi/internal/plugins/services/storage"
 )
 
 type M = acceptance.M
@@ -461,6 +460,18 @@ func storageAccountsSuite() acceptance.Suite {
 			),
 		},
 		{
+			// An explicit null is omitted too: the configuration does not
+			// manage the property, and Azure keeps its value.
+			Name: "encryptionUpdateOmitsNullInfrastructureEncryption", Rules: []string{"omit_on_update:properties.encryption.requireInfrastructureEncryption"},
+			Script: acceptance.Omits(
+				account(M{"accessTier": "Hot", "encryption": encryption(nil, nil)}),
+				account(M{"accessTier": "Cool", "encryption": encryption(nil, M{"requireInfrastructureEncryption": nil})}),
+				acceptance.AzureAccepts(acceptance.RemoteAbsent("properties.encryption.requireInfrastructureEncryption"), acceptance.Remote("properties.accessTier", "Cool")),
+				acceptance.RemoteAbsent("properties.encryption.requireInfrastructureEncryption"),
+				acceptance.Remote("properties.accessTier", "Cool"),
+			),
+		},
+		{
 			// An account created with the property keeps it when an update
 			// omits it; Azure accepts it unchanged too, so the omission only
 			// has to be harmless here.
@@ -478,18 +489,18 @@ func storageAccountsSuite() acceptance.Suite {
 		{
 			Name: "bypassWrittenDifferently", Rules: []string{"equivalent:properties.networkAcls.bypass"},
 			Script: acceptance.NoDrift(account(M{"networkAcls": M{"defaultAction": "Allow", "bypass": "metrics,AzureServices"}}),
-				account(M{"networkAcls": M{"defaultAction": "Allow", "bypass": "Logging, AzureServices"}}),
+				acceptance.Changes{"equivalent:properties.networkAcls.bypass": account(M{"networkAcls": M{"defaultAction": "Allow", "bypass": "Logging, AzureServices"}})},
 				acceptance.Remote("properties.networkAcls.bypass", "Metrics, AzureServices")),
 		},
 		{
 			Name: "extendedLocationWrittenDifferently", Rules: []string{"equivalent:extendedLocation.name"},
 			Offline: acceptance.OfflineRegistration,
-			Script: acceptance.NoDrift(edge("Los Angeles"), edge("Dallas"),
+			Script: acceptance.NoDrift(edge("Los Angeles"), acceptance.Changes{"equivalent:extendedLocation.name": edge("Dallas")},
 				acceptance.Remote("extendedLocation.name", "losangeles")),
 		},
 	}
 	return acceptance.Suite{
-		Plugin: storage.StorageAccounts(),
+		Type: "Microsoft.Storage/storageAccounts",
 		Fixture: acceptance.Fixture{
 			Location: true,
 			Envelope: func(acceptance.Data) M { return M{"kind": "StorageV2", "sku": M{"name": "Standard_LRS"}} },

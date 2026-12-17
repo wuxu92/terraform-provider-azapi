@@ -56,6 +56,25 @@ func ruleMarker(id string) string {
 	return fmt.Sprintf("(rule `%s`)", id)
 }
 
+// firedRules checks the finding lines of one severity, each ending in its
+// rule marker, for rules: it returns the rules no line names, and whether a
+// line naming one of them contains fragment.
+func firedRules(rules, lines []string, fragment string) (silent []string, matched bool) {
+	for _, id := range rules {
+		fired := false
+		for _, line := range lines {
+			if strings.Contains(line, ruleMarker(id)) {
+				fired = true
+				matched = matched || strings.Contains(line, fragment)
+			}
+		}
+		if !fired {
+			silent = append(silent, id)
+		}
+	}
+	return silent, matched
+}
+
 // expectation is a diagnostic a step must, or must not, report.
 type expectation struct {
 	summary string
@@ -97,18 +116,9 @@ func (e expectation) check(diags []diagnostic) error {
 		}
 	}
 	var problems []string
-	matched := false
-	for _, id := range e.rules {
-		fired := false
-		for _, line := range lines {
-			if strings.Contains(line, ruleMarker(id)) {
-				fired = true
-				matched = matched || strings.Contains(line, e.fragment)
-			}
-		}
-		if !fired {
-			problems = append(problems, fmt.Sprintf("rule %s has no finding in a %q diagnostic", id, e.summary))
-		}
+	silent, matched := firedRules(e.rules, lines, e.fragment)
+	for _, id := range silent {
+		problems = append(problems, fmt.Sprintf("rule %s has no finding in a %q diagnostic", id, e.summary))
 	}
 	if len(e.rules) == 0 {
 		matched = slices.ContainsFunc(lines, func(line string) bool { return strings.Contains(line, e.fragment) })

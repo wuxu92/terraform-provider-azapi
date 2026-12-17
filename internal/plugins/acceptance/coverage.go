@@ -15,8 +15,9 @@ import (
 // plugins of one service:
 //
 //   - declarations are plugins the catalog registers, unchanged, and each
-//     suite's plugin is its declaration, unchanged: a suite cannot test a
-//     modified or advisory copy;
+//     suite exercises the declaration the catalog registers for its Type,
+//     one of declarations: a suite cannot test a copy that differs from what
+//     the provider ships;
 //   - every enforced plugin has a suite, and no suite is for an advisory one;
 //   - every rule of every verified compiled plugin is the rule of a case;
 //   - each case is well formed and its configuration renders;
@@ -29,21 +30,25 @@ import (
 //     KeepsInPlace case fails for some mutant.
 func RequireCoverage(t *testing.T, declarations []plugins.Plugin, suites ...Suite) {
 	t.Helper()
-	used := make([]bool, len(suites))
+	resolved := make([]Suite, 0, len(suites))
+	for _, s := range suites {
+		rs, err := s.resolve()
+		if err != nil {
+			t.Errorf("suite for %s: %v", s.Type, err)
+			continue
+		}
+		resolved = append(resolved, rs)
+	}
+	used := make([]bool, len(resolved))
 	for _, p := range declarations {
 		if err := sameCompiled(p, catalog.Registry.Plugins()); err != nil {
 			t.Errorf("%s %s: %v", p.Type, p.Versions, err)
 		}
 		var found []int
-		for i, s := range suites {
-			if strings.EqualFold(s.Plugin.Type, p.Type) && s.Plugin.Versions == p.Versions {
+		for i, s := range resolved {
+			if strings.EqualFold(s.plugin.Type, p.Type) && s.plugin.Versions == p.Versions {
 				found = append(found, i)
-			}
-		}
-		for _, i := range found {
-			used[i] = true
-			if err := sameAs(suites[i].Plugin, p); err != nil {
-				t.Errorf("suite for %s %s: %v", p.Type, p.Versions, err)
+				used[i] = true
 			}
 		}
 		switch {
@@ -55,15 +60,15 @@ func RequireCoverage(t *testing.T, declarations []plugins.Plugin, suites ...Suit
 			t.Errorf("%s %s has %d acceptance suites; merge them", p.Type, p.Versions, len(found))
 		}
 	}
-	for i, s := range suites {
+	for i, s := range resolved {
 		if !used[i] {
-			t.Errorf("suite for %s %s: the plugin is not one of the service's declarations", s.Plugin.Type, s.Plugin.Versions)
+			t.Errorf("suite for %s %s: the plugin is not one of the service's declarations", s.plugin.Type, s.plugin.Versions)
 		}
-		if !s.Plugin.Enforce {
+		if !s.plugin.Enforce {
 			continue
 		}
 		for _, problem := range s.problems() {
-			t.Errorf("%s: %s", s.Plugin.Type, problem)
+			t.Errorf("%s: %s", s.plugin.Type, problem)
 		}
 	}
 }
@@ -72,7 +77,7 @@ func (s Suite) problems() []string {
 	var problems []string
 	add := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
 
-	registry, err := plugins.NewRegistry(s.Plugin)
+	registry, err := plugins.NewRegistry(s.plugin)
 	if err != nil {
 		return []string{err.Error()}
 	}
@@ -99,8 +104,8 @@ func (s Suite) problems() []string {
 		for _, p := range c.validateScript() {
 			add("%s: %s", prefix, p)
 		}
-		version := s.version(c)
-		cp := registry.Lookup(s.Plugin.Type, version)
+		version := s.version()
+		cp := registry.Lookup(s.plugin.Type, version)
 		if cp == nil {
 			add("%s: the plugin does not cover API version %s", prefix, version)
 			continue
@@ -166,19 +171,6 @@ func (s Suite) problems() []string {
 	return problems
 }
 
-// sameAs reports whether the suite plugin p compiles to what the declaration
-// does.
-func sameAs(p, declaration plugins.Plugin) error {
-	r, err := plugins.NewRegistry(declaration)
-	if err != nil {
-		return err
-	}
-	if err := sameCompiled(p, r.Plugins()); err != nil {
-		return fmt.Errorf("the suite's plugin is not the service's declaration: %w", err)
-	}
-	return nil
-}
-
 // sameCompiled reports whether each compiled plugin of p is one of want, by
 // what the plugin declares: its range, enforcement, verified version, rule
 // IDs, effects, paths and summaries, and the paths it keeps remote values
@@ -240,9 +232,9 @@ func (s Suite) acceptsProblems() []string {
 		for _, id := range c.Rules {
 			if !slices.ContainsFunc(s.Cases, func(o Case) bool {
 				kind := o.Script.evidence.kind
-				return (kind == evidenceRejects || kind == evidenceIgnores) && slices.Contains(o.Rules, id)
+				return o.Offline == OnlineCase && (kind == evidenceRejects || kind == evidenceIgnores) && slices.Contains(o.Rules, id)
 			}) {
-				problems = append(problems, fmt.Sprintf("case %q: Azure accepts the request, and rule %s has no case with AzureRejects or AzureIgnores evidence showing why it exists", c.Name, id))
+				problems = append(problems, fmt.Sprintf("case %q: Azure accepts the request, and rule %s has no live case with AzureRejects or AzureIgnores evidence showing why it exists", c.Name, id))
 			}
 		}
 	}
@@ -252,7 +244,7 @@ func (s Suite) acceptsProblems() []string {
 // rangeVerified reports whether a compiled plugin holds some version the
 // plugin is verified with.
 func rangeVerified(p *plugins.Plugin) bool {
-	return p.Versions.From == "" || holdsVerified(p, p.Versions)
+	return holdsVerified(p, p.Versions)
 }
 
 // holdsVerified reports whether r holds a version p is verified with: its
@@ -307,9 +299,13 @@ func (s Suite) killProblems(registry *plugins.Registry) []string {
 			if c.Offline != OnlineCase {
 				continue
 			}
-			if keep := c.Script.kind == keepsInPlace; (keep || !killed) && s.kills(m, c) {
+			keep := c.Script.kind == keepsInPlace
+			if !keep && killed {
+				continue
+			}
+			if k, replayed := s.kills(m, c); k {
 				killed = true
-				keepKilled[c.Name] = keepKilled[c.Name] || keep
+				keepKilled[c.Name] = keepKilled[c.Name] || (keep && replayed)
 			}
 		}
 		if killed {
@@ -317,7 +313,10 @@ func (s Suite) killProblems(registry *plugins.Registry) []string {
 		}
 		var killers []string
 		for _, c := range s.Cases {
-			if c.Offline != OnlineCase && s.kills(m, c) {
+			if c.Offline == OnlineCase {
+				continue
+			}
+			if k, _ := s.kills(m, c); k {
 				killers = append(killers, c.Name)
 			}
 		}
@@ -328,7 +327,7 @@ func (s Suite) killProblems(registry *plugins.Registry) []string {
 			sole[killers[0]] = true
 		}
 	}
-	custom := customRuleIDs(s.Plugin)
+	custom := customRuleIDs(s.plugin)
 	isCustom := func(id string) bool { return custom[id] }
 	for _, c := range s.Cases {
 		switch {

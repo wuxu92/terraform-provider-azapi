@@ -20,13 +20,3 @@ const (
 // policyError is part of the error plugins.Policy.Validate returns for a
 // disabled rule no plugin declares.
 const policyError = "no rule has ID"
-
-// Rule-ID prefixes plugins.NewRegistry gives the rules of a kind.
-const (
-	prefixTransition       = "transition:"
-	prefixPreserveChildren = "preserve_children:"
-	prefixResendImmutable  = "resend_immutable:"
-	prefixOmitOnUpdate     = "omit_on_update:"
-	prefixClearOnRemove    = "clear_on_remove:"
-	prefixRequiredOnCreate = "required_on_create:"
-)

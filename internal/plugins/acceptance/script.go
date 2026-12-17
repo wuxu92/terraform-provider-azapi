@@ -2,6 +2,7 @@ package acceptance
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/Azure/terraform-provider-azapi/internal/plugins"
@@ -17,9 +18,7 @@ const (
 	replacesOnChange
 	keepsInPlace
 	preserves
-	resends
 	omits
-	clears
 	sendsOnCreate
 	noDrift
 	noDiff
@@ -53,9 +52,9 @@ type kindSpec struct {
 	diagnostic bool
 	severity   plugins.Severity
 	// effects are the effects of the rules the script can exercise, and
-	// prefix restricts request scripts to the rules of one request field.
+	// ruleKind restricts request scripts to the rules of one request field.
 	effects  []plugins.Effect
-	prefix   string
+	ruleKind plugins.RuleKind
 	evidence evidenceNeed
 	// live returns the Terraform steps of a case, and replay checks the
 	// case offline.
@@ -67,8 +66,8 @@ var kinds [scriptKinds]kindSpec
 
 func init() {
 	diagnostics := []plugins.Effect{plugins.EffectDiagnostics, plugins.EffectReplace}
-	request := func(name, prefix string, change bool) kindSpec {
-		return kindSpec{name: name, change: change, effects: []plugins.Effect{plugins.EffectRequest}, prefix: prefix,
+	request := func(name string, ruleKind plugins.RuleKind, change bool) kindSpec {
+		return kindSpec{name: name, change: change, effects: []plugins.Effect{plugins.EffectRequest}, ruleKind: ruleKind,
 			live: (*runner).requestSteps, replay: (*replay).request}
 	}
 	kinds = [scriptKinds]kindSpec{
@@ -84,11 +83,9 @@ func init() {
 			live: (*runner).replaceSteps, replay: (*replay).replaces},
 		keepsInPlace: {name: "KeepsInPlace", change: true, effects: diagnostics, evidence: evidenceUnused,
 			live: (*runner).keepSteps, replay: (*replay).keeps},
-		preserves:     request("Preserves", prefixPreserveChildren, true),
-		resends:       request("Resends", prefixResendImmutable, true),
-		omits:         request("Omits", prefixOmitOnUpdate, true),
-		clears:        request("Clears", prefixClearOnRemove, true),
-		sendsOnCreate: request("SendsOnCreate", prefixRequiredOnCreate, false),
+		preserves:     request("Preserves", plugins.KindPreserveChildren, true),
+		omits:         request("Omits", plugins.KindOmitOnUpdate, true),
+		sendsOnCreate: request("SendsOnCreate", plugins.KindRequiredOnCreate, false),
 		noDrift: {name: "NoDrift", effects: []plugins.Effect{plugins.EffectDrift}, evidence: evidenceUnused,
 			live: (*runner).noDriftSteps, replay: (*replay).drift},
 		noDiff: {name: "NoDiff", change: true, effects: []plugins.Effect{plugins.EffectDrift}, evidence: evidenceUnused,
@@ -103,8 +100,8 @@ func init() {
 type Script struct {
 	kind     scriptKind
 	from, to M
-	// changed is a drift script's body with a genuine change.
-	changed  M
+	// changed are a drift script's genuine changes.
+	changed  Changes
 	expect   string
 	evidence Evidence
 	checks   []RemoteCheck
@@ -122,9 +119,10 @@ func (s Script) change() bool {
 	return s.spec().change
 }
 
-// applies reports whether the live script creates the resource: a create
-// diagnostic creates it only when Azure takes the request.
-func (s Script) applies() bool {
+// createsResource reports whether the live script leaves a resource of the
+// suite's type in Azure. A create diagnostic sends its off-half request too,
+// but Azure creates the resource only when it takes the request.
+func (s Script) createsResource() bool {
 	if k := s.spec(); k.diagnostic && !k.change {
 		return s.evidence.kind == evidenceIgnores || s.evidence.kind == evidenceAccepts
 	}
@@ -189,21 +187,9 @@ func Preserves(from, to M, ev Evidence, checks ...RemoteCheck) Script {
 	return Script{kind: preserves, from: from, to: to, evidence: ev, checks: checks}
 }
 
-// Resends is Preserves for a ResendImmutable rule.
-func Resends(from, to M, ev Evidence, checks ...RemoteCheck) Script {
-	return Script{kind: resends, from: from, to: to, evidence: ev, checks: checks}
-}
-
 // Omits is Preserves for an OmitOnUpdate rule: to sets the property.
 func Omits(from, to M, ev Evidence, checks ...RemoteCheck) Script {
 	return Script{kind: omits, from: from, to: to, evidence: ev, checks: checks}
-}
-
-// Clears is Preserves for a ClearOnRemove rule: from sets the property and
-// to removes it. No enforced plugin has a ClearOnRemove rule yet; the gate
-// requires a case for every rule, so a new one needs this script.
-func Clears(from, to M, ev Evidence, checks ...RemoteCheck) Script {
-	return Script{kind: clears, from: from, to: to, evidence: ev, checks: checks}
 }
 
 // SendsOnCreate creates body, which omits a property a RequiredOnCreate rule
@@ -213,12 +199,18 @@ func SendsOnCreate(body M, ev Evidence, checks ...RemoteCheck) Script {
 	return Script{kind: sendsOnCreate, to: body, evidence: ev, checks: checks}
 }
 
+// Changes are the genuine changes of a drift script, by rule ID: for each
+// rule of the case, its body with a different value of that rule's property
+// only.
+type Changes map[string]M
+
 // NoDrift creates body, which Azure writes differently as remote describes:
 // with the rules on the next plan is empty; with them off it is not. changed
-// is body with a genuine change of the rules' properties: with the rules on,
-// its plan updates the resource, so the rules do not hide every difference.
-// Offline, remote is applied to body to make the document Azure returns.
-func NoDrift(body, changed M, remote ...RemoteCheck) Script {
+// has a genuine change for each rule: with every rule on, its plan updates
+// the resource, so no rule hides a real difference. Offline, remote is
+// applied to body to make the document Azure returns, and each rule alone
+// off must make it drift.
+func NoDrift(body M, changed Changes, remote ...RemoteCheck) Script {
 	return Script{kind: noDrift, to: body, changed: changed, checks: remote}
 }
 
@@ -227,8 +219,8 @@ func NoDrift(body, changed M, remote ...RemoteCheck) Script {
 // the same resource written differently: with the rules on the plan is
 // empty; with them off it is not. remote holds for from as Azure returns it,
 // and offline it is applied to from to make the document Azure returns.
-// changed is to with a genuine change, as for NoDrift.
-func NoDiff(from, to, changed M, remote ...RemoteCheck) Script {
+// changed has a genuine change of to for each rule, as for NoDrift.
+func NoDiff(from, to M, changed Changes, remote ...RemoteCheck) Script {
 	return Script{kind: noDiff, from: from, to: to, changed: changed, checks: remote}
 }
 
@@ -265,8 +257,15 @@ func (c Case) validateScript() []string {
 		if len(s.checks) == 0 {
 			add("%s needs the remote values Azure writes differently", s)
 		}
-		if s.changed == nil {
-			add("%s needs a body with a genuine change", s)
+		for _, id := range c.Rules {
+			if s.changed[id] == nil {
+				add("%s needs a genuine change of rule %s", s, id)
+			}
+		}
+		for _, id := range sortedKeys(s.changed) {
+			if !slices.Contains(c.Rules, id) {
+				add("%s has a genuine change of rule %s, which the case does not name", s, id)
+			}
 		}
 		for _, rc := range s.checks {
 			if rc.kind == remoteLen {
@@ -280,9 +279,9 @@ func (c Case) validateScript() []string {
 // fits reports whether a script of kind k can exercise a rule.
 func (k kindSpec) fits(info plugins.RuleInfo) error {
 	for _, e := range k.effects {
-		if info.Effect == e && strings.HasPrefix(info.ID, k.prefix) {
+		if info.Effect == e && (k.ruleKind == "" || info.Kind == k.ruleKind) {
 			return nil
 		}
 	}
-	return fmt.Errorf("a %s case cannot exercise a %s rule", k.name, info.Effect)
+	return fmt.Errorf("a %s case cannot exercise a %s rule of %s", k.name, info.Effect, info.Kind)
 }

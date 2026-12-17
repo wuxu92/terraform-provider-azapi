@@ -50,6 +50,10 @@ func Run(t *testing.T, s Suite) {
 	if os.Getenv("ARM_TEST_LOCATION") == "" {
 		t.Fatal("ARM_TEST_LOCATION must be set")
 	}
+	s, err := s.resolve()
+	if err != nil {
+		t.Fatal(err)
+	}
 	client, err := acc.BuildTestClient()
 	if err != nil {
 		t.Fatalf("building the Azure client: %v", err)
@@ -73,7 +77,7 @@ func Run(t *testing.T, s Suite) {
 			for _, lc := range cases {
 				t.Run(lc.name, func(t *testing.T) {
 					t.Parallel()
-					r := &runner{suite: s, c: lc.c, data: liveData(), version: s.version(lc.c), client: client, rec: &recorder{}}
+					r := &runner{suite: s, c: lc.c, data: liveData(), version: s.version(), client: client, rec: &recorder{}}
 					r.run(t, lc.steps(r))
 				})
 			}
@@ -397,20 +401,23 @@ func (r *runner) requestSteps() []step {
 		action: plancheck.ResourceActionUpdate, checks: s.checks, expect: adjusted})
 }
 
-// genuineChange plans the script's changed body with t: a real change still
-// plans an update, so the rules do not hide every difference.
-func (r *runner) genuineChange(t toggle) step {
-	return step{label: "plan a genuine change with " + t.String(), toggle: t, body: r.c.Script.changed, plan: true, nonEmpty: true,
-		action: plancheck.ResourceActionUpdate}
+// genuineChanges plan the script's changed body of each rule with t: a real
+// change of the rule's property still plans an update, so the rule does not
+// hide every difference.
+func (r *runner) genuineChanges(t toggle) []step {
+	var steps []step
+	for _, id := range r.c.Rules {
+		steps = append(steps, step{label: fmt.Sprintf("plan a genuine change of rule %s with %s", id, t), toggle: t, body: r.c.Script.changed[id],
+			plan: true, nonEmpty: true, action: plancheck.ResourceActionUpdate})
+	}
+	return steps
 }
 
 func (r *runner) noDriftSteps() []step {
 	s := r.c.Script
-	return []step{
-		{label: "create with " + on().String(), toggle: on(), body: s.to, checks: s.checks},
-		r.genuineChange(on()),
-		{label: "refresh with " + r.off().String(), toggle: r.off(), body: s.to, plan: true, nonEmpty: true},
-	}
+	steps := []step{{label: "create with " + on().String(), toggle: on(), body: s.to, checks: s.checks}}
+	steps = append(steps, r.genuineChanges(on())...)
+	return append(steps, step{label: "refresh with " + r.off().String(), toggle: r.off(), body: s.to, plan: true, nonEmpty: true})
 }
 
 // noDiffSteps have another client write from, past the checks of the
@@ -418,10 +425,10 @@ func (r *runner) noDriftSteps() []step {
 func (r *runner) noDiffSteps() []step {
 	s := r.c.Script
 	direct := unchecked()
-	return []step{
+	steps := []step{
 		{label: "create from with " + direct.String(), toggle: direct, body: s.from, checks: s.checks},
 		{label: "plan to with " + direct.String(), toggle: direct, body: s.to, plan: true},
-		r.genuineChange(direct),
-		{label: "plan to with " + r.unguarded().String(), toggle: r.unguarded(), body: s.to, plan: true, nonEmpty: true},
 	}
+	steps = append(steps, r.genuineChanges(direct)...)
+	return append(steps, step{label: "plan to with " + r.unguarded().String(), toggle: r.unguarded(), body: s.to, plan: true, nonEmpty: true})
 }

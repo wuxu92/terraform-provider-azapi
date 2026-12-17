@@ -277,7 +277,7 @@ Replacement:
 
 Request adjustments:
 
-- An update omits `properties.encryption.requireInfrastructureEncryption` when its value is the same as the account's (`false` when Azure does not report it): Azure keeps the account's value, and rejects an update that sends the property, even unchanged, as read-only when the account was created without it. A change of the value replaces the account (see Replacement); when the replacement does not run, because its `force_new` rule is disabled or `replace` is not an allowed effect, the update sends the change and Azure rejects it as read-only.
+- An update omits `properties.encryption.requireInfrastructureEncryption` when its value is the same as the account's (`false` when Azure does not report it), or `null`: Azure keeps the account's value, and rejects an update that sends the property, even unchanged, as read-only when the account was created without it. A change of the value replaces the account (see Replacement); when the replacement does not run, because its `force_new` rule is disabled or `replace` is not an allowed effect, the update sends the change and Azure rejects it as read-only.
 
 Drift:
 

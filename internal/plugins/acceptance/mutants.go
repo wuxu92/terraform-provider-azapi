@@ -11,8 +11,9 @@ import (
 // mutant is the plugin with one part of its rules removed: a part of the
 // declaration, or a whole rule.
 type mutant struct {
-	label  string
-	plugin plugins.Plugin
+	label    string
+	plugin   plugins.Plugin
+	registry *plugins.Registry
 	// removed is the ID of a rule the mutant drops: the replay keeps the
 	// declaration and disables the rule, so the cases that name it still
 	// compile. Removing one Requirement, ForceNew path, request rule
@@ -23,9 +24,19 @@ type mutant struct {
 }
 
 // mutants returns the declaration mutants of the suite's plugin and one
-// mutant without each rule of a verified compiled plugin.
+// mutant without each rule of a verified compiled plugin. A declaration
+// mutant the registry rejects cannot ship, so no case needs to fail for it:
+// it is left out.
 func (s Suite) mutants(registry *plugins.Registry) []mutant {
-	out := declarationMutants(s.Plugin)
+	var out []mutant
+	for _, m := range declarationMutants(s.plugin) {
+		r, err := plugins.NewRegistry(m.plugin)
+		if err != nil {
+			continue
+		}
+		m.registry = r
+		out = append(out, m)
+	}
 	var seen []string
 	for _, cp := range registry.Plugins() {
 		if !rangeVerified(cp) {
@@ -34,35 +45,31 @@ func (s Suite) mutants(registry *plugins.Registry) []mutant {
 		for _, info := range cp.RuleInfos() {
 			if !slices.Contains(seen, info.ID) {
 				seen = append(seen, info.ID)
-				out = append(out, mutant{label: "rule " + info.ID, plugin: s.Plugin, removed: info.ID})
+				out = append(out, mutant{label: "rule " + info.ID, plugin: s.plugin, registry: registry, removed: info.ID})
 			}
 		}
 	}
 	return out
 }
 
-// kills reports whether case c fails against m. A mutant the registry
-// rejects cannot ship, and one that no longer covers the case's version
-// leaves it untested: both count as killed. Otherwise the case must fail when
-// replayed against the mutant; a mutant that drops a rule the case names
-// fails it only if the case sees the rule's effect go.
-func (s Suite) kills(m mutant, c Case) bool {
-	registry, err := plugins.NewRegistry(m.plugin)
-	if err != nil {
-		return true
-	}
-	version := s.version(c)
-	cp := registry.Lookup(s.Plugin.Type, version)
+// kills reports whether case c fails against m, and whether it was replayed
+// to tell. A mutant that no longer covers the case's version leaves it
+// untested, which counts as killed without a replay. Otherwise the case must
+// fail when replayed against the mutant; a mutant that drops a rule the case
+// names fails it only if the case sees the rule's effect go.
+func (s Suite) kills(m mutant, c Case) (killed, replayed bool) {
+	version := s.version()
+	cp := m.registry.Lookup(s.plugin.Type, version)
 	if cp == nil {
-		return true
+		return true, false
 	}
 	ms := s
-	ms.Plugin = m.plugin
+	ms.plugin = m.plugin
 	var removed []string
 	if m.removed != "" {
 		removed = []string{m.removed}
 	}
-	return ms.replay(cp, version, c, removed) != nil
+	return ms.replay(cp, version, c, removed) != nil, true
 }
 
 // customRuleIDs are the IDs of the CustomizeDiff rules of p: Go code the
@@ -82,8 +89,9 @@ func customRuleIDs(p plugins.Plugin) map[string]bool {
 }
 
 // declarationMutants returns p with each Validate check, Transition, Retired
-// value, Defaults entry and Versioned set removed in turn, also inside each
-// Versioned set. A Versioned set whose range holds no version the plugin is
+// value, Defaults entry and Versioned set removed in turn, and with each
+// severity, Transition outcome between Reject and Warn, and SendChanges
+// flipped in turn, also inside each Versioned set. A Versioned set whose range holds no version the plugin is
 // verified with has no mutants: no case runs there.
 func declarationMutants(p plugins.Plugin) []mutant {
 	var out []mutant
@@ -117,18 +125,52 @@ type rulesMutant struct {
 func ruleMutants(r plugins.Rules) []rulesMutant {
 	var out []rulesMutant
 	for _, at := range sortedKeys(r.Validate) {
-		for i := range r.Validate[at] {
+		for i, check := range r.Validate[at] {
 			m := r
 			m.Validate = withoutElement(r.Validate, at, i)
 			out = append(out, rulesMutant{label: fmt.Sprintf("Validate check %d of %s", i+1, at), rules: m})
+			flipped, isWarning := plugins.WarningCheck(check)
+			if !isWarning {
+				flipped = plugins.AsWarning(check)
+			}
+			m.Validate = withElement(r.Validate, at, i, flipped)
+			out = append(out, rulesMutant{label: fmt.Sprintf("Validate check %d of %s with its severity flipped", i+1, at), rules: m})
 		}
 	}
 	for _, at := range sortedKeys(r.Transitions) {
-		for i := range r.Transitions[at] {
+		for i, t := range r.Transitions[at] {
 			m := r
 			m.Transitions = withoutElement(r.Transitions, at, i)
 			out = append(out, rulesMutant{label: fmt.Sprintf("Transition %d of %s", i+1, at), rules: m})
+			switch t.Outcome {
+			case plugins.Reject:
+				t.Outcome = plugins.Warn
+			case plugins.Warn:
+				t.Outcome = plugins.Reject
+			default:
+				continue
+			}
+			m.Transitions = withElement(r.Transitions, at, i, t)
+			out = append(out, rulesMutant{label: fmt.Sprintf("Transition %d of %s with Reject and Warn swapped", i+1, at), rules: m})
 		}
+	}
+	for i := range r.Requirements {
+		m := r
+		m.Requirements = slices.Clone(r.Requirements)
+		m.Requirements[i].Severity = flipSeverity(m.Requirements[i].Severity)
+		out = append(out, rulesMutant{label: fmt.Sprintf("Requirement %d with its severity flipped", i+1), rules: m})
+	}
+	for i, ret := range r.Retired {
+		m := r
+		m.Retired = slices.Clone(r.Retired)
+		m.Retired[i].Severity = flipSeverity(ret.Severity)
+		out = append(out, rulesMutant{label: fmt.Sprintf("the retired values of %s with their severity flipped", ret.Path), rules: m})
+	}
+	for i, rule := range r.OmitOnUpdate {
+		m := r
+		m.OmitOnUpdate = slices.Clone(r.OmitOnUpdate)
+		m.OmitOnUpdate[i].SendChanges = !rule.SendChanges
+		out = append(out, rulesMutant{label: fmt.Sprintf("OmitOnUpdate %s with SendChanges flipped", rule.Path), rules: m})
 	}
 	for i, ret := range r.Retired {
 		for j, v := range ret.Values {
@@ -169,6 +211,24 @@ func withoutElement[V any](m map[string][]V, key string, i int) map[string][]V {
 		out[key] = rest
 	}
 	return out
+}
+
+// withElement returns a copy of m with element i of m[key] replaced by v.
+func withElement[V any](m map[string][]V, key string, i int, v V) map[string][]V {
+	out := make(map[string][]V, len(m))
+	for k, e := range m {
+		out[k] = e
+	}
+	out[key] = slices.Clone(m[key])
+	out[key][i] = v
+	return out
+}
+
+func flipSeverity(s plugins.Severity) plugins.Severity {
+	if s == plugins.Warning {
+		return plugins.Error
+	}
+	return plugins.Warning
 }
 
 func sortedKeys[V any](m map[string]V) []string {

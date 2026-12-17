@@ -69,6 +69,10 @@ type planRequest struct {
 	// noRemote plans without the remote values azapi_resource keeps, as for
 	// a resource created before the plugin kept them.
 	noRemote bool
+	// throughInvalid plans on past validation errors, which stop
+	// azapi_resource before the plan, so that the rules' findings,
+	// replacements and request are seen for a body the schema rejects.
+	throughInvalid bool
 }
 
 // request returns the plan request of the case bodies from and to.
@@ -113,18 +117,15 @@ func (rp *replay) diagnostic() {
 	script := rp.c.Script
 	req, got, off := rp.plan()
 	want := script.spec().severity
-	matched := false
-	for _, id := range rp.c.Rules {
-		fired := false
-		for _, f := range got.findings {
-			if f.Rule == id && f.Severity == want {
-				fired = true
-				matched = matched || strings.Contains(detailLine(f), script.expect)
-			}
+	var lines []string
+	for _, f := range got.findings {
+		if f.Severity == want {
+			lines = append(lines, detailLine(f))
 		}
-		if !fired {
-			rp.fail("rule %s reports no %s; findings: %s", id, severityName(want), listFindings(got.findings))
-		}
+	}
+	silent, matched := firedRules(rp.c.Rules, lines, script.expect)
+	for _, id := range silent {
+		rp.fail("rule %s reports no %s; findings: %s", id, severityName(want), listFindings(got.findings))
 	}
 	if !matched {
 		rp.fail("no finding of the rules contains %q; findings: %s", script.expect, listFindings(got.findings))
@@ -137,9 +138,32 @@ func (rp *replay) diagnostic() {
 		rp.fail("with %s the change replaces: %s", rp.off(), listFindings(off.replace))
 	}
 	if script.evidence.kind != evidenceNone {
-		rp.clean("sending with "+rp.unguarded().String(), rp.evaluate(rp.unguarded(), req))
+		rp.sends(req)
 	}
 	rp.edges(req, got)
+}
+
+// sends evaluates the off-half's evidence request, unguarded: it plans
+// cleanly and sends the planned value of each rule's property. Otherwise the
+// evidence would be about another request, e.g. one a request rule removes
+// the value from.
+func (rp *replay) sends(req planRequest) {
+	e := rp.evaluate(rp.unguarded(), req)
+	label := "sending with " + rp.unguarded().String()
+	rp.clean(label, e)
+	for _, id := range rp.c.Rules {
+		info, ok := rp.info(id)
+		if !ok || info.Path == "" {
+			continue
+		}
+		want := valuesAt(req.to, info.Path)
+		if len(want) == 0 {
+			continue
+		}
+		if got := valuesAt(e.sent, info.Path); !reflect.DeepEqual(normalize(got), normalize(want)) {
+			rp.fail("%s, the request has %s = %s, not the planned %s: the evidence is not about the planned value", label, info.Path, jsonString(got), jsonString(want))
+		}
+	}
 }
 
 func (rp *replay) replaces() {
@@ -160,7 +184,7 @@ func (rp *replay) replaces() {
 	if len(off.replace) != 0 {
 		rp.fail("with %s the change still replaces: %s", rp.off(), listFindings(off.replace))
 	}
-	rp.clean("sending with "+rp.unguarded().String(), rp.evaluate(rp.unguarded(), req))
+	rp.sends(req)
 	rp.edges(req, got)
 }
 
@@ -209,25 +233,39 @@ func (rp *replay) drift() {
 	if written == nil {
 		written = script.to
 	}
-	if drifted, err := rp.drifts(rp.on(), written, script.changed, script.checks); err == nil && !drifted {
-		rp.fail("the genuine change shows no difference with every rule on: the rules hide it")
-	}
 	for _, id := range rp.c.Rules {
-		if drifted, _ := rp.drifts(ruleOff(append([]string{id}, rp.removed...)...), script.from, script.to, script.checks); !drifted {
+		changed := script.changed[id]
+		if info, ok := rp.info(id); ok && changed != nil {
+			if !sameBesides(rp.s.requestBody(script.to), rp.s.requestBody(changed), info.Path) {
+				rp.fail("the genuine change of rule %s changes more than %s", id, info.Path)
+			}
+		}
+		if drifted, err := rp.drifts(rp.on(), written, changed, script.checks); err != nil {
+			rp.fail("%v", err)
+		} else if !drifted {
+			rp.fail("the genuine change of rule %s shows no difference with every rule on: the rules hide it", id)
+		}
+		if drifted, err := rp.drifts(ruleOff(append([]string{id}, rp.removed...)...), script.from, script.to, script.checks); err != nil {
+			rp.fail("%v", err)
+		} else if !drifted {
 			rp.fail("the remote body does not drift with rule %s off", id)
 		}
 	}
 }
 
 // edges plans the generated edge variants of req, whose plan with every rule
-// on is got:
+// on is got. The variants of a rule's value plan on past validation errors,
+// so that a property the schema requires is checked too, and set every
+// element of an array the rule's path goes through:
 //
-//   - each rule's value unknown until apply: the rule reports nothing, as it
-//     cannot tell yet (it may plan a replacement: the value may change);
+//   - each rule's value unknown until apply: the rule reports nothing and
+//     plans no request edit, as it cannot tell yet (it may plan a
+//     replacement: the value may change);
 //   - each rule's value removed from to, or null: the rule reports nothing
 //     and plans no replacement, as removing a property is how a
 //     configuration stops managing it; only a transition may warn, e.g. that
-//     Azure keeps the value;
+//     Azure keeps the value. The request of a request rule is the same for
+//     null as for the value removed;
 //   - an update without the remote values azapi_resource keeps, as for a
 //     resource created before the plugin: no finding, replacement or request
 //     edit the update with them does not have. A null prior without them
@@ -240,33 +278,46 @@ func (rp *replay) drift() {
 func (rp *replay) edges(req planRequest, got evaluation) {
 	for _, id := range rp.c.Rules {
 		info, ok := rp.info(id)
-		if !ok || strings.Contains(info.Path, "[") {
+		if !ok || info.Path == "" {
 			continue
 		}
 		at := info.Path
-		if v, _ := plugins.Value(req.to, at); v == nil || plugins.IsUnknown(v) {
+		if !slices.ContainsFunc(valuesAt(req.to, at), func(v any) bool { return v != nil && !plugins.IsUnknown(v) }) {
 			continue
 		}
-		unknown := deepCopy(req.to).(map[string]any)
-		plugins.Set(unknown, at, plugins.Unknown)
-		if fs := ruleFindings(rp.evaluate(rp.on(), planRequest{from: req.from, to: unknown}).findings, id); len(fs) != 0 {
+		variant := func(edit func(obj map[string]any, key string)) evaluation {
+			to := deepCopy(req.to).(map[string]any)
+			eachAt(to, at, func(obj map[string]any, key string) {
+				if _, ok := obj[key]; ok {
+					edit(obj, key)
+				}
+			})
+			return rp.evaluate(rp.on(), planRequest{from: req.from, to: to, throughInvalid: true})
+		}
+		unknown := variant(func(obj map[string]any, key string) { obj[key] = plugins.Unknown })
+		if fs := append(ruleFindings(unknown.findings, id), ruleFindings(unknown.edits, id)...); len(fs) != 0 {
 			rp.fail("with %s unknown until apply, rule %s reports %s", at, id, listFindings(fs))
 		}
+		var sent []map[string]any
 		for _, how := range []string{"removed from", "null in"} {
-			removed := deepCopy(req.to).(map[string]any)
-			if how == "null in" {
-				plugins.Set(removed, at, nil)
-			} else {
-				plugins.Delete(removed, at)
-			}
-			e := rp.evaluate(rp.on(), planRequest{from: req.from, to: removed})
+			e := variant(func(obj map[string]any, key string) {
+				if how == "null in" {
+					obj[key] = nil
+				} else {
+					delete(obj, key)
+				}
+			})
 			fs := ruleFindings(e.findings, id)
-			if strings.HasPrefix(id, prefixTransition) {
+			if info.Kind == plugins.KindTransition {
 				fs = ruleFindings(e.errors(), id)
 			}
 			if fs = append(fs, ruleFindings(e.planReplace, id)...); len(fs) != 0 {
 				rp.fail("with %s %s to, rule %s reports %s", at, how, id, listFindings(fs))
 			}
+			sent = append(sent, e.sent)
+		}
+		if info.Effect == plugins.EffectRequest && !reflect.DeepEqual(normalize(sent[0]), normalize(sent[1])) {
+			rp.fail("with %s null in to, rule %s sends %s; with it removed, %s", at, id, jsonString(sent[1]), jsonString(sent[0]))
 		}
 	}
 	if req.from == nil {
@@ -347,8 +398,10 @@ type evaluation struct {
 	planReplace, replace []plugins.Finding
 	// edits are the request edits the plan reports.
 	edits []plugins.Finding
-	// put are the edits PreparePut makes to the request.
-	put []plugins.Finding
+	// put are the edits PreparePut makes to the request, and sent the
+	// request body it leaves; nil when no request is sent.
+	put  []plugins.Finding
+	sent map[string]any
 	// changed reports whether an update changes the body.
 	changed bool
 }
@@ -391,14 +444,14 @@ func evaluate(p *plugins.Plugin, version string, with toggle, req planRequest, s
 		e.invalid = len(e.findings) != len(validated) || (e.enforced && slices.ContainsFunc(validated, func(f plugins.Finding) bool {
 			return f.Severity == plugins.Error
 		}))
-		if e.invalid {
+		if e.invalid && !req.throughInvalid {
 			return e
 		}
 	}
 	e.findings = append(e.findings, a.Unsupported()...)
 	e.findings = append(e.findings, a.Denied()...)
 	if req.from != nil {
-		planned = withoutIgnoredPaths(planned, req.from, with.ignore)
+		planned = plugins.WithoutIgnoredPaths(planned, req.from, with.ignore)
 	}
 	diff := plugins.Diff{Planned: planned, Date: time.Now().UTC().Format(time.DateOnly)}
 	var owned []string
@@ -431,24 +484,57 @@ func evaluate(p *plugins.Plugin, version string, with toggle, req planRequest, s
 		put.Remote = deepCopy(req.from).(map[string]any)
 	}
 	e.put = a.PreparePut(put)
+	e.sent = put.Body
 	return e
 }
 
-// withoutIgnoredPaths is planned with the prior values at the paths of
-// ignore_body_changes, as azapi_resource plans them.
-func withoutIgnoredPaths(planned, prior map[string]any, ignored []string) map[string]any {
-	if len(ignored) == 0 {
-		return planned
-	}
-	out := deepCopy(planned).(map[string]any)
-	for _, at := range ignored {
-		if v, _ := plugins.Value(prior, at); v != nil {
-			plugins.Set(out, at, deepCopy(v))
-		} else {
-			plugins.Delete(out, at)
+// eachAt calls fn with the object and key of each value at the rule path
+// raw in doc, absent or not, every element of an array marked [] in turn. A
+// path that ends in [] stands for the array.
+func eachAt(doc any, raw string, fn func(obj map[string]any, key string)) {
+	var walk func(v any, segs []string)
+	walk = func(v any, segs []string) {
+		obj, ok := v.(map[string]any)
+		if !ok {
+			return
+		}
+		key, each := strings.CutSuffix(segs[0], "[]")
+		if len(segs) == 1 {
+			fn(obj, key)
+			return
+		}
+		if !each {
+			walk(obj[key], segs[1:])
+			return
+		}
+		list, _ := obj[key].([]any)
+		for _, e := range list {
+			walk(e, segs[1:])
 		}
 	}
+	walk(doc, strings.Split(raw, "."))
+}
+
+// valuesAt returns the values present at the rule path raw in doc, null
+// included.
+func valuesAt(doc any, raw string) []any {
+	var out []any
+	eachAt(doc, raw, func(obj map[string]any, key string) {
+		if v, ok := obj[key]; ok {
+			out = append(out, v)
+		}
+	})
 	return out
+}
+
+// sameBesides reports whether a and b are the same documents but for the
+// values at the rule path raw.
+func sameBesides(a, b map[string]any, raw string) bool {
+	a, b = deepCopy(a).(map[string]any), deepCopy(b).(map[string]any)
+	for _, doc := range []map[string]any{a, b} {
+		eachAt(doc, raw, func(obj map[string]any, key string) { delete(obj, key) })
+	}
+	return reflect.DeepEqual(normalize(a), normalize(b))
 }
 
 // schemaFindings are the errors azapi_resource's embedded schema validation
