@@ -13,7 +13,7 @@ import (
 
 const (
 	assignmentName = "8b0e6c2a-4f0c-5c34-9d1e-6a0f6c1d2e3f"
-	principalID    = "026783dd-f731-44d5-8abd-ddf562c33b40"
+	principalID    = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 	readerRole     = "/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleDefinitions/acdd72a7-3385-48ef-bd42-f606fba81ae7"
 )
 

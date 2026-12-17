@@ -54,6 +54,14 @@ func Expr(expr string, offline any) Ref {
 	return Ref{Expr: expr, Offline: offline}
 }
 
+// TenantID and ObjectID are the tenant and the object ID of the principal
+// that runs the live test, read from data.azapi_client_config; offline they
+// are placeholder UUIDs. Use them instead of writing real IDs into a suite.
+var (
+	TenantID = Expr("data.azapi_client_config.current.tenant_id", "00000000-0000-0000-0000-000000000001")
+	ObjectID = Expr("data.azapi_client_config.current.object_id", "00000000-0000-0000-0000-000000000002")
+)
+
 // Data is what fixtures render a configuration from: the random names and
 // locations of one live test, or fixed values offline.
 type Data struct {

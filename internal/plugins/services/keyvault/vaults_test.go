@@ -10,16 +10,11 @@ import (
 
 type M = acceptance.M
 
-var (
-	tenantID = acceptance.Expr("data.azapi_client_config.current.tenant_id", "72031ed9-9b48-4bb7-804a-0d1a2a44e7be")
-	objectID = acceptance.Expr("data.azapi_client_config.current.object_id", "026783dd-f731-44d5-8abd-ddf562c33b40")
-)
-
 // vault returns a vault body: valid properties with set applied, a nil value
 // removing the property.
 func vault(set M) M {
 	properties := M{
-		"tenantId":                  tenantID,
+		"tenantId":                  acceptance.TenantID,
 		"sku":                       M{"family": "A", "name": "standard"},
 		"softDeleteRetentionInDays": 7,
 		"accessPolicies":            []any{},
@@ -36,7 +31,7 @@ func vault(set M) M {
 
 // policy is an access policy for the test client.
 func policy(permissions M) M {
-	return M{"tenantId": tenantID, "objectId": objectID, "permissions": permissions}
+	return M{"tenantId": acceptance.TenantID, "objectId": acceptance.ObjectID, "permissions": permissions}
 }
 
 // networkAcls is a vault with network ACLs written differently from what
@@ -184,7 +179,7 @@ func vaultsSuite() acceptance.Suite {
 			{
 				Name: "objectIDNotUUID", Rules: []string{"validate:properties.accessPolicies[].objectId"},
 				Script: acceptance.FlagsOnCreate(vault(M{"accessPolicies": []any{M{
-					"tenantId": tenantID, "objectId": "my-app", "permissions": M{"keys": []any{"Get"}},
+					"tenantId": acceptance.TenantID, "objectId": "my-app", "permissions": M{"keys": []any{"Get"}},
 				}}}), "UUID", acceptance.AzureRejects(`Invalid value found at accessPolicies\[0\].ObjectId`)),
 			},
 			{
@@ -233,8 +228,8 @@ func vaultsSuite() acceptance.Suite {
 					vault(M{"accessPolicies": nil, "enabledForDeployment": true, "createMode": "recover"}),
 					acceptance.AzureRejects(`The parameter accessPolicies is not specified`),
 					acceptance.RemoteLen("properties.accessPolicies", 1),
-					acceptance.Remote("properties.accessPolicies[0].tenantId", tenantID),
-					acceptance.Remote("properties.accessPolicies[0].objectId", objectID),
+					acceptance.Remote("properties.accessPolicies[0].tenantId", acceptance.TenantID),
+					acceptance.Remote("properties.accessPolicies[0].objectId", acceptance.ObjectID),
 					acceptance.Remote("properties.accessPolicies[0].permissions", M{"keys": []any{"Get"}}),
 					acceptance.Remote("properties.enabledForDeployment", true),
 				),

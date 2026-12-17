@@ -162,7 +162,7 @@ func storageAccountsSuite() acceptance.Suite {
 			account(M{"networkAcls": acls(M{"virtualNetworkRules": []any{M{"id": identityID}}})}), "Microsoft.Network/virtualNetworks/subnets", acceptance.AzureRejects(`Values for request parameters are invalid: networkAcls\.virtualNetworkRules\[\*\]\.id`)),
 		flags("resourceAccessRuleNotResourceID", []string{"validate:properties.networkAcls.resourceAccessRules[].resourceId"},
 			account(M{"networkAcls": acls(M{"resourceAccessRules": []any{M{
-				"tenantId": "72031ed9-9b48-4bb7-804a-0d1a2a44e7be", "resourceId": "not-an-id",
+				"tenantId": acceptance.TenantID, "resourceId": "not-an-id",
 			}}})}), "resource ID", acceptance.AzureRejects(`Values for request parameters are invalid: networkAcls\.resourceAccessRules\[\*\]\.resourceId`)),
 		warns("resourceAccessRuleTenantNotUUID", "validate:properties.networkAcls.resourceAccessRules[].tenantId",
 			account(M{"networkAcls": acls(M{"resourceAccessRules": []any{M{"tenantId": "contoso", "resourceId": acceptance.Expr(
