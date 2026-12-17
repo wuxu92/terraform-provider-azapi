@@ -29,6 +29,12 @@ func share(set M) M {
 	return M{"properties": properties}
 }
 
+// tagged sets the body's tags to {"step": step}.
+func tagged(body M, step string) M {
+	body["tags"] = M{"step": step}
+	return body
+}
+
 func TestAccFileShares(t *testing.T) {
 	acceptance.Run(t, fileSharesSuite())
 }
@@ -48,24 +54,29 @@ func fileSharesSuite() acceptance.Suite {
 				acceptance.AzureRejects(`AllowedVirtualNetworks entry 'not-a-subnet-id' is not a valid ARM resource ID`)),
 		},
 
-		// Removals Azure refuses.
+		// Removals Azure refuses. azapi plans no update for a body that only
+		// removes what Azure returns, so each change also flips a property
+		// Azure updates in place.
 		{
 			Name: "protocolRemoved", Rules: []string{"transition:properties.protocol"},
-			Script: acceptance.RejectsChange(share(nil), share(M{"protocol": nil}), "cannot be removed",
+			Script: acceptance.RejectsChange(share(M{"publicNetworkAccess": "Enabled"}),
+				share(M{"publicNetworkAccess": "Disabled", "protocol": nil}), "cannot be removed",
 				acceptance.AzureRejects(`Resource property 'Protocols' has invalid value`)),
 		},
 		{
 			Name: "storageRemoved", Rules: []string{"transition:properties.provisionedStorageGiB"},
-			Script: acceptance.RejectsChange(share(nil), share(M{"provisionedStorageGiB": nil}), "cannot be removed",
+			Script: acceptance.RejectsChange(share(M{"publicNetworkAccess": "Enabled"}),
+				share(M{"publicNetworkAccess": "Disabled", "provisionedStorageGiB": nil}), "cannot be removed",
 				acceptance.AzureRejects(`Resource property 'ProvisionedStorageGiB' has invalid value`)),
 		},
 		{
 			// Removing properties removes the protocol and the storage too,
-			// so no body breaks the properties rule alone.
+			// so no body breaks the properties rule alone. Only tags are
+			// left to change.
 			Name: "propertiesRemoved",
 			Rules: []string{"transition:properties", "transition:properties.protocol",
 				"transition:properties.provisionedStorageGiB"},
-			Script: acceptance.RejectsChange(share(nil), M{}, "cannot be removed",
+			Script: acceptance.RejectsChange(tagged(share(nil), "from"), tagged(M{}, "to"), "cannot be removed",
 				acceptance.AzureRejects(`Request body cannot be deserialized`)),
 		},
 
