@@ -361,14 +361,6 @@ func storageAccountsSuite() acceptance.Suite {
 				"identity":           M{"userAssignedIdentity": identity},
 			})}), "UserAssigned", acceptance.AzureRejects(`Values for request parameters are invalid: properties\.encryption\.identity\.`)),
 		},
-		flags("activeDirectoryWithoutProperties", []string{
-			"requirement:properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainName",
-			"requirement:properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainGuid",
-			"requirement:properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.azureStorageSid",
-			"requirement:properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainSid",
-			"requirement:properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.forestName",
-			"requirement:properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.netBiosDomainName",
-		}, ad(M{"directoryServiceOptions": "AD"}), "directoryServiceOptions` is AD", acceptance.AzureRejects(`Account property azureFilesIdentityBasedAuthentication\.activeDirectoryProperties is required`)),
 
 		// Transitions of kind.
 		{
@@ -526,6 +518,26 @@ func storageAccountsSuite() acceptance.Suite {
 			Script: acceptance.NoDrift(edge("Los Angeles"), acceptance.Changes{"equivalent:extendedLocation.name": edge("Dallas")},
 				acceptance.Remote("extendedLocation.name", "losangeles")),
 		},
+	}
+	// Each AD property is required on its own: a complete set but for one is
+	// rejected for that property.
+	for _, omit := range []struct{ name, property string }{
+		{"activeDirectoryWithoutDomainName", "domainName"},
+		{"activeDirectoryWithoutDomainGUID", "domainGuid"},
+		{"activeDirectoryWithoutAzureStorageSid", "azureStorageSid"},
+		{"activeDirectoryWithoutDomainSid", "domainSid"},
+		{"activeDirectoryWithoutForestName", "forestName"},
+		{"activeDirectoryWithoutNetBiosDomainName", "netBiosDomainName"},
+	} {
+		properties := M{
+			"domainName": "contoso.com", "domainGuid": "aebfc118-9fa9-4732-a21f-d98e41a77ae1", "netBiosDomainName": "contoso",
+			"forestName": "contoso.com", "domainSid": "S-1-5-21-1-2-3", "azureStorageSid": "S-1-5-21-1-2-3-4",
+		}
+		delete(properties, omit.property)
+		cases = append(cases, flags(omit.name,
+			[]string{"requirement:properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties." + omit.property},
+			ad(M{"directoryServiceOptions": "AD", "activeDirectoryProperties": properties}), "directoryServiceOptions` is AD",
+			acceptance.AzureRejects(`The required property `+omit.property+` is missing\.`)))
 	}
 	return acceptance.Suite{
 		Type: "Microsoft.Storage/storageAccounts",

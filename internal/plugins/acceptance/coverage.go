@@ -154,6 +154,9 @@ func (s Suite) problems() []string {
 	for _, problem := range s.nullProblems(registry) {
 		add("%s", problem)
 	}
+	for _, problem := range s.sharedEvidenceProblems(registry) {
+		add("%s", problem)
+	}
 
 	for _, cp := range registry.Plugins() {
 		if !rangeVerified(cp) {
@@ -222,6 +225,46 @@ func fingerprint(p *plugins.Plugin) []string {
 // without returns the lines of a that b lacks.
 func without(a, b []string) []string {
 	return slices.DeleteFunc(slices.Clone(a), func(line string) bool { return slices.Contains(b, line) })
+}
+
+// sharedEvidenceProblems reports the diagnostic cases that check two
+// requirements of one group, as RequiredWhen declares: the same message and
+// severity about different properties. Each can be broken alone, with the
+// others' properties set, and Azure may answer each differently, so each
+// needs its own case and evidence.
+func (s Suite) sharedEvidenceProblems(registry *plugins.Registry) []string {
+	cp := registry.Lookup(s.plugin.Type, s.version())
+	if cp == nil {
+		return nil
+	}
+	type group struct {
+		message  string
+		severity plugins.Severity
+	}
+	groups := map[string]group{}
+	for _, r := range cp.Rules.Requirements {
+		groups[r.RuleID()] = group{r.Message, r.Severity}
+	}
+	var problems []string
+	for _, c := range s.Cases {
+		if !c.Script.spec().diagnostic {
+			continue
+		}
+		seen := map[group]string{}
+		for _, id := range c.Rules {
+			g, ok := groups[id]
+			if !ok {
+				continue
+			}
+			if other, ok := seen[g]; ok {
+				problems = append(problems, fmt.Sprintf("case %q: rules %s and %s are one requirement of different properties: "+
+					"give each its own case, with the others' properties set, and its own evidence", c.Name, other, id))
+				break
+			}
+			seen[g] = id
+		}
+	}
+	return problems
 }
 
 // acceptsProblems reports the cases whose AzureAccepts evidence cannot be

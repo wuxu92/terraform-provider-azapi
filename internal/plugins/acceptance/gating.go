@@ -264,15 +264,16 @@ func (s Suite) replayGating(r *plugins.Registry) []string {
 }
 
 // ignoreCase returns the first live case whose change ignore_body_changes
-// can hide: a RejectsChange or ReplacesOnChange case whose to differs from
-// from only at the rules' paths, and those paths.
+// can hide: a RejectsChange or ReplacesOnChange case without a Through body,
+// which the gating steps do not replay, whose to differs from from only at
+// the rules' paths, and those paths.
 func (s Suite) ignoreCase() (Case, []string, bool) {
 	r, err := plugins.NewRegistry(s.plugin)
 	if err != nil {
 		return Case{}, nil, false
 	}
 	for _, c := range s.Cases {
-		if c.Offline != OnlineCase || c.Expensive || (c.Script.kind != rejectsChange && c.Script.kind != replacesOnChange) {
+		if c.Offline != OnlineCase || c.Expensive || c.Script.through != nil || (c.Script.kind != rejectsChange && c.Script.kind != replacesOnChange) {
 			continue
 		}
 		p := r.Lookup(s.plugin.Type, s.version())

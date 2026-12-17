@@ -225,6 +225,14 @@ func vaultsSuite() acceptance.Suite {
 					acceptance.RemoteLen("properties.accessPolicies", 0)),
 			},
 			{
+				// Azure does not require the list of an RBAC vault, and stores
+				// the empty list the rule sends: the edit changes nothing.
+				Name: "rbacCreateSendsAccessPolicies", Rules: []string{"required_on_create:properties.accessPolicies"},
+				Script: acceptance.SendsOnCreate(vault(M{"enableRbacAuthorization": true, "accessPolicies": omitted}),
+					acceptance.AzureAccepts(acceptance.RemoteLen("properties.accessPolicies", 0)),
+					acceptance.RemoteLen("properties.accessPolicies", 0), acceptance.Remote("properties.enableRbacAuthorization", true)),
+			},
+			{
 				Name: "createSendsNullAccessPolicies", Rules: []string{"required_on_create:properties.accessPolicies"},
 				Script: acceptance.SendsOnCreate(vault(M{"accessPolicies": nil}), acceptance.AzureRejects(`The parameter accessPolicies is not specified`),
 					acceptance.RemoteLen("properties.accessPolicies", 0)).NullShowsDiff(),

@@ -128,20 +128,20 @@ func ruleMutants(r plugins.Rules) []rulesMutant {
 		for i, check := range r.Validate[at] {
 			m := r
 			m.Validate = withoutElement(r.Validate, at, i)
-			out = append(out, rulesMutant{label: fmt.Sprintf("Validate check %d of %s", i+1, at), rules: m})
+			out = append(out, rulesMutant{label: fmt.Sprintf("check %d of rule %s", i+1, plugins.KindValidate.ID(at)), rules: m})
 			flipped, isWarning := plugins.WarningCheck(check)
 			if !isWarning {
 				flipped = plugins.AsWarning(check)
 			}
 			m.Validate = withElement(r.Validate, at, i, flipped)
-			out = append(out, rulesMutant{label: fmt.Sprintf("Validate check %d of %s with its severity flipped", i+1, at), rules: m})
+			out = append(out, rulesMutant{label: fmt.Sprintf("check %d of rule %s with its severity flipped", i+1, plugins.KindValidate.ID(at)), rules: m})
 		}
 	}
 	for _, at := range sortedKeys(r.Transitions) {
 		for i, t := range r.Transitions[at] {
 			m := r
 			m.Transitions = withoutElement(r.Transitions, at, i)
-			out = append(out, rulesMutant{label: fmt.Sprintf("Transition %d of %s", i+1, at), rules: m})
+			out = append(out, rulesMutant{label: fmt.Sprintf("transition %d of rule %s", i+1, plugins.KindTransition.ID(at)), rules: m})
 			switch t.Outcome {
 			case plugins.Reject:
 				t.Outcome = plugins.Warn
@@ -151,7 +151,7 @@ func ruleMutants(r plugins.Rules) []rulesMutant {
 				continue
 			}
 			m.Transitions = withElement(r.Transitions, at, i, t)
-			out = append(out, rulesMutant{label: fmt.Sprintf("Transition %d of %s with Reject and Warn swapped", i+1, at), rules: m})
+			out = append(out, rulesMutant{label: fmt.Sprintf("transition %d of rule %s with Reject and Warn swapped", i+1, plugins.KindTransition.ID(at)), rules: m})
 		}
 	}
 	for i := range r.Requirements {
@@ -164,13 +164,13 @@ func ruleMutants(r plugins.Rules) []rulesMutant {
 		m := r
 		m.Retired = slices.Clone(r.Retired)
 		m.Retired[i].Severity = flipSeverity(ret.Severity)
-		out = append(out, rulesMutant{label: fmt.Sprintf("the retired values of %s with their severity flipped", ret.Path), rules: m})
+		out = append(out, rulesMutant{label: fmt.Sprintf("rule %s with its severity flipped", plugins.KindRetired.ID(ret.Path)), rules: m})
 	}
 	for i, rule := range r.OmitOnUpdate {
 		m := r
 		m.OmitOnUpdate = slices.Clone(r.OmitOnUpdate)
 		m.OmitOnUpdate[i].SendChanges = !rule.SendChanges
-		out = append(out, rulesMutant{label: fmt.Sprintf("OmitOnUpdate %s with SendChanges flipped", rule.Path), rules: m})
+		out = append(out, rulesMutant{label: fmt.Sprintf("rule %s with SendChanges flipped", plugins.KindOmitOnUpdate.ID(rule.Path)), rules: m})
 	}
 	for i, ret := range r.Retired {
 		for j, v := range ret.Values {
@@ -181,7 +181,7 @@ func ruleMutants(r plugins.Rules) []rulesMutant {
 			} else {
 				m.Retired[i].Values = slices.Delete(slices.Clone(ret.Values), j, j+1)
 			}
-			out = append(out, rulesMutant{label: fmt.Sprintf("retired value %s of %s", v, ret.Path), rules: m})
+			out = append(out, rulesMutant{label: fmt.Sprintf("retired value %s of rule %s", v, plugins.KindRetired.ID(ret.Path)), rules: m})
 		}
 	}
 	for _, at := range sortedKeys(r.Defaults) {
@@ -192,6 +192,7 @@ func ruleMutants(r plugins.Rules) []rulesMutant {
 				m.Defaults[k] = v
 			}
 		}
+		// Defaults are no rule, so the label names the path.
 		out = append(out, rulesMutant{label: fmt.Sprintf("the default of %s", at), rules: m})
 	}
 	return out

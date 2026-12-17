@@ -365,21 +365,39 @@ func (r *runner) diagnosticSteps() []step {
 	return steps
 }
 
+// evidenceSteps send the evidence request of body with t. When Azure
+// applies it, the state keeps the applied body, so they remove the resource
+// and, for a change script, set the case up again from scratch under a fresh
+// name, as a soft-deleted resource such as a Key Vault keeps its name. They
+// return the name suffix of the steps after them.
+func (r *runner) evidenceSteps(t toggle, body M) ([]step, string) {
+	ev, applied := r.evidence(t, body)
+	if ev == nil {
+		return nil, ""
+	}
+	steps := []step{*ev}
+	if !applied {
+		return steps, ""
+	}
+	const suffix = "2"
+	steps = append(steps, step{label: "remove the resource", toggle: on()})
+	if r.c.Script.change() {
+		for _, st := range r.setup() {
+			st.suffix = suffix
+			steps = append(steps, st)
+		}
+	}
+	return steps, suffix
+}
+
 func (r *runner) replaceSteps() []step {
 	s := r.c.Script
 	steps := append(r.setup(),
 		step{label: "plan the change with " + r.off().String(), toggle: r.off(), body: s.to, plan: true, nonEmpty: true,
 			action: plancheck.ResourceActionUpdate, expect: r.absent()})
-	if ev, applied := r.evidence(r.unguarded(), s.to); ev != nil {
-		steps = append(steps, *ev)
-		if applied {
-			// The state keeps the applied body, so recreate from scratch.
-			steps = append(steps, step{label: "remove the resource", toggle: on()})
-			steps = append(steps, r.setup()...)
-		}
-	}
-	return append(steps, step{label: "replace with " + on().String(), toggle: on(), body: s.to, action: plancheck.ResourceActionReplace,
-		expect: []expectation{{summary: summaryReplace, rules: r.c.Rules, fragment: s.expect}}})
+	evidence, suffix := r.evidenceSteps(r.unguarded(), s.to)
+	return append(append(steps, evidence...), step{label: "replace with " + on().String(), toggle: on(), body: s.to, suffix: suffix,
+		action: plancheck.ResourceActionReplace, expect: []expectation{{summary: summaryReplace, rules: r.c.Rules, fragment: s.expect}}})
 }
 
 func (r *runner) keepSteps() []step {
@@ -399,25 +417,15 @@ func (r *runner) requestSteps() []step {
 	if s.nullShowsDiff {
 		apply.nonEmpty, apply.after = true, plancheck.ResourceActionUpdate
 	}
+	evidence, suffix := r.evidenceSteps(r.off(), s.to)
 	if !s.change() {
-		var steps []step
-		if ev, applied := r.evidence(r.off(), s.to); ev != nil {
-			steps = append(steps, *ev)
-			if applied {
-				steps = append(steps, step{label: "remove the resource", toggle: on()})
-			}
-		}
+		// Create under another name: an evidence create Azure applied leaves
+		// a soft-deleted resource holding the first.
 		apply.label, apply.suffix, apply.action = "create with "+on().String(), "2", plancheck.ResourceActionCreate
-		return append(steps, apply)
+		return append(evidence, apply)
 	}
-	steps := r.setup()
-	if ev, applied := r.evidence(r.off(), s.to); ev != nil {
-		steps = append(steps, *ev)
-		if applied {
-			steps = append(steps, r.setup()...)
-		}
-	}
-	return append(steps, apply)
+	apply.suffix = suffix
+	return append(append(r.setup(), evidence...), apply)
 }
 
 // genuineChanges plan the script's changed body of each rule with t: a real

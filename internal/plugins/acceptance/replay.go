@@ -120,18 +120,41 @@ func (rp *replay) info(id string) (plugins.RuleInfo, bool) {
 	return info, ok
 }
 
+// silent fails the replay when e has a finding, a replacement or a request
+// edit of the case's rules, as the live recorder does for a step that
+// expects no diagnostic naming them.
+func (rp *replay) silent(label string, e evaluation) {
+	var named []plugins.Finding
+	for _, fs := range [][]plugins.Finding{e.findings, e.planReplace, e.replace, e.edits, e.put} {
+		for _, f := range fs {
+			if slices.Contains(rp.c.Rules, f.Rule) {
+				named = append(named, f)
+			}
+		}
+	}
+	if len(named) != 0 {
+		rp.fail("%s, the case's rules are not silent: %s", label, listFindings(named))
+	}
+}
+
 // plan evaluates the case's change with the rules on and off, and checks
 // what every change script needs: from creates cleanly, the update to a
-// Through body applies in place, and to changes the body.
+// Through body applies in place with the case's rules silent, and to changes
+// the body. An offline case's from need not create cleanly, as it may model
+// a state no live configuration produces.
 func (rp *replay) plan() (req planRequest, got, off evaluation) {
 	script := rp.c.Script
 	req = rp.changeRequest()
-	if script.change() && rp.c.Offline == OnlineCase {
+	if script.change() {
 		created := rp.s.doc(rp.c, script.from)
-		rp.clean("creating from", rp.evaluate(rp.on(), planRequest{to: created}))
+		if rp.c.Offline == OnlineCase {
+			rp.clean("creating from", rp.evaluate(rp.on(), planRequest{to: created}))
+		}
 		if script.through != nil {
 			e := rp.evaluate(rp.on(), planRequest{from: created, to: req.from})
-			rp.clean("updating to the Through body", e)
+			label := "updating to the Through body"
+			rp.clean(label, e)
+			rp.silent(label, e)
 			switch {
 			case !e.changed:
 				rp.fail("the Through body does not change from")
@@ -146,6 +169,17 @@ func (rp *replay) plan() (req planRequest, got, off evaluation) {
 		rp.fail("to does not change the body")
 	}
 	return req, got, off
+}
+
+// offHalf checks the plan with the case's rules off: it plans cleanly, in
+// place, and the rules are silent.
+func (rp *replay) offHalf(off evaluation) {
+	label := "planning with " + rp.off().String()
+	rp.clean(label, off)
+	rp.silent(label, off)
+	if len(off.replace) != 0 {
+		rp.fail("with %s the change replaces: %s", rp.off(), listFindings(off.replace))
+	}
 }
 
 func (rp *replay) diagnostic() {
@@ -168,10 +202,7 @@ func (rp *replay) diagnostic() {
 	if want == plugins.Warning {
 		rp.clean("planning with every rule on", got)
 	}
-	rp.clean("planning with "+rp.off().String(), off)
-	if len(off.replace) != 0 {
-		rp.fail("with %s the change replaces: %s", rp.off(), listFindings(off.replace))
-	}
+	rp.offHalf(off)
 	if script.evidence.kind != evidenceNone {
 		rp.sends(req)
 	}
@@ -179,24 +210,33 @@ func (rp *replay) diagnostic() {
 }
 
 // sends evaluates the off-half's evidence request, unguarded: it plans
-// cleanly and sends the planned value of each rule's property. Otherwise the
-// evidence would be about another request, e.g. one a request rule removes
-// the value from.
+// cleanly, the case's rules are silent, and it sends the planned value of
+// each rule's property.
 func (rp *replay) sends(req planRequest) {
 	e := rp.evaluate(rp.unguarded(), req)
 	label := "sending with " + rp.unguarded().String()
 	rp.clean(label, e)
+	rp.silent(label, e)
+	rp.sendsPlanned(label, e, req)
+}
+
+// sendsPlanned fails the replay unless e sends a request with the planned
+// value at each of the case's rule paths: the value to has, null included,
+// or nothing when to omits it. Otherwise the evidence would be about another
+// request, e.g. one a request rule adds the value to or removes it from.
+func (rp *replay) sendsPlanned(label string, e evaluation, req planRequest) {
+	if e.sent == nil {
+		rp.fail("%s, no request is sent: the evidence is about no request", label)
+		return
+	}
 	for _, id := range rp.c.Rules {
 		info, ok := rp.info(id)
 		if !ok || info.Path == "" {
 			continue
 		}
-		want := valuesAt(req.to, info.Path)
-		if len(want) == 0 {
-			continue
-		}
-		if got := valuesAt(e.sent, info.Path); !reflect.DeepEqual(normalize(got), normalize(want)) {
-			rp.fail("%s, the request has %s = %s, not the planned %s: the evidence is not about the planned value", label, info.Path, jsonString(got), jsonString(want))
+		if sent, want := valuesAt(e.sent, info.Path), valuesAt(req.to, info.Path); !sameJSON(sent, want) {
+			rp.fail("%s, the request sends %s at %s, not the planned %s: the evidence is not about the planned value",
+				label, sentValues(sent), info.Path, sentValues(want))
 		}
 	}
 }
@@ -215,10 +255,7 @@ func (rp *replay) replaces() {
 		rp.fail("no replacement of the rules contains %q; replacements: %s", script.expect, listFindings(got.replace))
 	}
 	rp.clean("planning with every rule on", got)
-	rp.clean("planning with "+rp.off().String(), off)
-	if len(off.replace) != 0 {
-		rp.fail("with %s the change still replaces: %s", rp.off(), listFindings(off.replace))
-	}
+	rp.offHalf(off)
 	rp.sends(req)
 	rp.edges(req, got)
 }
@@ -247,7 +284,7 @@ func (rp *replay) request() {
 			rp.fail("rule %s makes no request edit; edits: %s", id, listFindings(got.put))
 		}
 	}
-	rp.clean("planning with "+rp.off().String(), off)
+	rp.offHalf(off)
 	rp.requests(req, got, off)
 	if script.change() {
 		if err := rp.siblingChange(req); err != nil {
@@ -263,26 +300,14 @@ func (rp *replay) request() {
 // it; with every rule on, the request carries the rule's edit, so a rule
 // that reports an edit it does not make fails.
 func (rp *replay) requests(req planRequest, got, off evaluation) {
-	for _, half := range []struct {
-		label string
-		e     evaluation
-	}{{"with " + rp.off().String(), off}, {"with every rule on", got}} {
-		if half.e.sent == nil {
-			rp.fail("%s, no request is sent", half.label)
-		}
+	rp.sendsPlanned("with "+rp.off().String(), off, req)
+	if got.sent == nil {
+		rp.fail("with every rule on, no request is sent")
+		return
 	}
 	for _, id := range rp.c.Rules {
 		info, ok := rp.info(id)
 		if !ok {
-			continue
-		}
-		if off.sent != nil {
-			if sent, want := valuesAt(off.sent, info.Path), valuesAt(req.to, info.Path); !sameJSON(sent, want) {
-				rp.fail("with %s, the request sends %s at %s, not the configured %s: the evidence is not about the configured value",
-					rp.off(), sentValues(sent), info.Path, sentValues(want))
-			}
-		}
-		if got.sent == nil {
 			continue
 		}
 		want, edit := rp.edited(req, info)
