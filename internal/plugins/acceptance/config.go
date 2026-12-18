@@ -2,6 +2,7 @@ package acceptance
 
 import (
 	"fmt"
+	"os"
 	"reflect"
 	"strings"
 
@@ -15,6 +16,12 @@ const resourceAddress = "azapi_resource.test"
 type toggle struct {
 	// pluginsOff leaves resource_plugins disabled in the provider.
 	pluginsOff bool
+	// noBlock omits the provider's resource_plugins block, so only the
+	// ARM_ENABLE_RESOURCE_PLUGINS environment variable enables plugins.
+	noBlock bool
+	// unenforced leaves the type out of the provider's enforced_types, so
+	// the plugin's errors are warnings.
+	unenforced bool
 	// noEffects leaves the type out of the provider's allowed_effects, so
 	// only the diagnostics rules run.
 	noEffects bool
@@ -52,6 +59,8 @@ func (t toggle) String() string {
 	switch {
 	case t.pluginsOff:
 		parts = append(parts, "plugins disabled")
+	case t.noBlock:
+		parts = append(parts, "no resource_plugins block")
 	case len(t.disabled) != 0:
 		parts = append(parts, fmt.Sprintf("rules %v off", t.disabled))
 	default:
@@ -59,6 +68,9 @@ func (t toggle) String() string {
 	}
 	if t.noEffects {
 		parts = append(parts, "no allowed_effects")
+	}
+	if t.unenforced {
+		parts = append(parts, "not in enforced_types")
 	}
 	if t.noSchema {
 		parts = append(parts, "schema validation off")
@@ -71,7 +83,13 @@ func (t toggle) String() string {
 
 // policy is the provider policy t configures, for offline evaluation.
 func (t toggle) policy(armType string) plugins.Policy {
+	if t.noBlock {
+		return plugins.Policy{Enabled: envEnabled()}
+	}
 	pol := plugins.Policy{Enabled: !t.pluginsOff}
+	if !t.unenforced {
+		pol.Enforced = []string{armType}
+	}
 	if !t.noEffects {
 		pol.Allowed = map[string][]plugins.Effect{armType: plugins.Effects}
 	}
@@ -79,6 +97,12 @@ func (t toggle) policy(armType string) plugins.Policy {
 		pol.Disabled = map[string][]string{armType: t.disabled}
 	}
 	return pol
+}
+
+// envEnabled reports whether ARM_ENABLE_RESOURCE_PLUGINS enables plugins
+// for a provider without a resource_plugins block.
+func envEnabled() bool {
+	return os.Getenv("ARM_ENABLE_RESOURCE_PLUGINS") == "true"
 }
 
 func (t toggle) resourceMode() plugins.Mode {
@@ -103,15 +127,21 @@ func (s Suite) config(d Data, c configuration) string {
 	f := s.Fixture
 	t := c.toggle
 	var b strings.Builder
-	fmt.Fprintf(&b, "provider \"azapi\" {\n  resource_plugins = {\n    enabled = %t\n", !t.pluginsOff)
-	if !t.noEffects {
-		fmt.Fprintf(&b, "    allowed_effects = {\n      %q = [\"replace\", \"request\", \"drift\"]\n    }\n", s.armType())
+	b.WriteString("provider \"azapi\" {\n")
+	if !t.noBlock {
+		fmt.Fprintf(&b, "  resource_plugins = {\n    enabled = %t\n", !t.pluginsOff)
+		if !t.unenforced {
+			fmt.Fprintf(&b, "    enforced_types = [%q]\n", s.armType())
+		}
+		if !t.noEffects {
+			fmt.Fprintf(&b, "    allowed_effects = {\n      %q = [\"replace\", \"request\", \"drift\"]\n    }\n", s.armType())
+		}
+		if len(t.disabled) != 0 {
+			fmt.Fprintf(&b, "    disabled_rules = {\n      %q = %s\n    }\n", s.armType(), hcl(toAny(t.disabled), 6))
+		}
+		b.WriteString("  }\n")
 	}
-	if len(t.disabled) != 0 {
-		fmt.Fprintf(&b, "    disabled_rules = {\n      %q = %s\n    }\n", s.armType(), hcl(toAny(t.disabled), 6))
-	}
-	fmt.Fprintf(&b, `  }
-}
+	fmt.Fprintf(&b, `}
 
 resource "azapi_resource" "resourceGroup" {
   type     = "Microsoft.Resources/resourceGroups@2021-04-01"

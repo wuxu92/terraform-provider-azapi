@@ -32,14 +32,16 @@ type Plugin struct {
 	// 2024-01-01-preview. Without it, the plugin covers stable versions only.
 	Previews bool
 	// Enforce marks a verified plugin: the API behavior its rules predict was
-	// confirmed live, up to VerifiedThrough. Only an enforced plugin reports
-	// Error findings as errors, and only an enforced plugin's replacement,
-	// request and drift rules can take effect (see Activate).
+	// confirmed live with each of VerifiedVersions. Only an enforced plugin
+	// reports Error findings as errors, and only for a verified version and a
+	// type the provider policy enforces; only an enforced plugin's
+	// replacement, request and drift rules can take effect (see Activate).
 	Enforce bool
-	// VerifiedThrough is the newest API version the rules were confirmed
-	// with. Required with Enforce; for later versions the plugin is advisory.
-	VerifiedThrough string
-	Rules           Rules
+	// VerifiedVersions lists the API versions the acceptance suite runs the
+	// rules against. Required with Enforce; for the other versions in
+	// Versions the plugin is advisory.
+	VerifiedVersions []string
+	Rules            Rules
 	// Versioned lists rules that hold for part of Versions only, e.g. for a
 	// property added in a later API version, or a behavior that ended. The
 	// rules for an API version are Rules plus every set whose range contains
@@ -53,7 +55,6 @@ type Plugin struct {
 	retired          []retirementRule
 	remote           []path
 	preserveChildren []requestRule
-	resendImmutable  []requestRule
 	omitOnUpdate     []requestRule
 	clearOnRemove    []requestRule
 	requiredOnCreate []requiredRule
@@ -95,7 +96,10 @@ type Rules struct {
 	Requirements []Requirement
 	// Transitions maps the path of a property to the ordered rules for how its
 	// value may change, checked on create and update. Array markers are not
-	// allowed.
+	// allowed. The Reject and Warn outcomes of a path are the diagnostics rule
+	// "transition:<path>"; its Replace outcomes are the replace rule
+	// "transition:<path>:replace". A matching outcome whose rule does not run
+	// still ends the evaluation of the path.
 	Transitions map[string][]Transition
 	// Retired lists values Azure no longer accepts, or still accepts but
 	// advises against: an error when the plan introduces one, a warning when
@@ -114,11 +118,6 @@ type Rules struct {
 	// omits them. Missing objects on the way are created, and only writable
 	// properties are copied. Array markers are not allowed.
 	PreserveChildren []RequestRule
-	// ResendImmutable lists ForceNew properties an update request copies from
-	// Azure when it has their parent object but omits them, because the API
-	// rejects an update of the parent without them. Array markers are not
-	// allowed.
-	ResendImmutable []RequestRule
 	// OmitOnUpdate lists properties an update request omits: the API applies
 	// them only when it creates the resource and mishandles them on update.
 	// With SendChanges, only a value that is the same as Azure's is omitted.
@@ -151,7 +150,10 @@ type CustomRule struct {
 	Path string
 	// Summary describes the rule, for the docs.
 	Summary string
-	// Replace reports that Check may plan replacements.
+	// Replace reports that Check plans replacements: the rule's effect is
+	// EffectReplace, so it runs only where replacements are allowed. Without
+	// it, the replacements Check returns are dropped. Report diagnostics that
+	// must run without replacements from a separate rule.
 	Replace bool
 	Check   func(Diff) DiffResult
 }
@@ -191,7 +193,6 @@ const (
 	KindRetired          RuleKind = "retired"
 	KindCustomizeDiff    RuleKind = "customize_diff"
 	KindPreserveChildren RuleKind = "preserve_children"
-	KindResendImmutable  RuleKind = "resend_immutable"
 	KindOmitOnUpdate     RuleKind = "omit_on_update"
 	KindClearOnRemove    RuleKind = "clear_on_remove"
 	KindRequiredOnCreate RuleKind = "required_on_create"
@@ -251,15 +252,9 @@ func (p *Plugin) Revision() string {
 	return p.revision
 }
 
-// Verified reports whether p is enforced and was verified with apiVersion or a
-// later version: an earlier date, or the same version.
+// Verified reports whether p is enforced and was verified with apiVersion.
 func (p *Plugin) Verified(apiVersion string) bool {
-	if !p.Enforce {
-		return false
-	}
-	date, ok := versionDate(apiVersion)
-	through, _ := versionDate(p.VerifiedThrough)
-	return ok && (date < through || strings.EqualFold(apiVersion, p.VerifiedThrough))
+	return p.Enforce && slices.ContainsFunc(p.VerifiedVersions, func(v string) bool { return strings.EqualFold(v, apiVersion) })
 }
 
 func (p *Plugin) compile() error {
@@ -270,10 +265,10 @@ func (p *Plugin) compile() error {
 		return err
 	}
 	switch {
-	case p.Enforce && p.VerifiedThrough == "":
-		return fmt.Errorf("an enforced plugin needs VerifiedThrough")
-	case !p.Enforce && p.VerifiedThrough != "":
-		return fmt.Errorf("VerifiedThrough is set, but the plugin is not enforced")
+	case p.Enforce && len(p.VerifiedVersions) == 0:
+		return fmt.Errorf("an enforced plugin needs VerifiedVersions")
+	case !p.Enforce && len(p.VerifiedVersions) != 0:
+		return fmt.Errorf("VerifiedVersions is set, but the plugin is not enforced")
 	}
 	r := p.Rules
 	p.refs = nil
@@ -351,13 +346,6 @@ func (p *Plugin) compile() error {
 				rule.known = true
 				sc.severity = Warning
 			}
-			if rel, ok := sc.check.(interface{ relativePaths() []string }); ok {
-				for _, key := range rel.relativePaths() {
-					if _, err := ref("validate", raw+"[]."+key, true); err != nil {
-						return err
-					}
-				}
-			}
 			rule.checks = append(rule.checks, sc)
 		}
 		if err := info(rule.id, KindValidate, EffectDiagnostics, raw, describeChecks(checks)); err != nil {
@@ -431,23 +419,32 @@ func (p *Plugin) compile() error {
 		if err != nil {
 			return err
 		}
-		effect := EffectDiagnostics
-		var messages []string
+		rule := transitionRule{raw: raw, path: parsed, transitions: transitions}
+		var diagnostics, replacements []string
 		for i, t := range transitions {
 			if err := t.validate(); err != nil {
 				return fmt.Errorf("transition %d of %q: %w", i, raw, err)
 			}
-			if t.Outcome == Replace {
-				effect = EffectReplace
-			}
-			if t.Message != "" {
-				messages = append(messages, t.Message)
+			switch t.Outcome {
+			case Reject, Warn:
+				diagnostics = append(diagnostics, t.Message)
+			case Replace:
+				replacements = append(replacements, t.Message)
 			}
 		}
-		if err := info(KindTransition.ID(raw), KindTransition, effect, raw, strings.Join(messages, "; ")); err != nil {
-			return err
+		if len(diagnostics) != 0 {
+			rule.id = KindTransition.ID(raw)
+			if err := info(rule.id, KindTransition, EffectDiagnostics, raw, strings.Join(diagnostics, "; ")); err != nil {
+				return err
+			}
 		}
-		p.transitions = append(p.transitions, transitionRule{raw: raw, path: parsed, transitions: transitions})
+		if len(replacements) != 0 {
+			rule.replaceID = KindTransition.ID(raw) + ":replace"
+			if err := info(rule.replaceID, KindTransition, EffectReplace, raw, strings.Join(replacements, "; ")); err != nil {
+				return err
+			}
+		}
+		p.transitions = append(p.transitions, rule)
 		keep(raw)
 	}
 	p.retired = nil
@@ -519,19 +516,20 @@ func (p *Plugin) compile() error {
 	if p.preserveChildren, err = requests(KindPreserveChildren, "an update that omits it resends the value Azure has", r.PreserveChildren); err != nil {
 		return err
 	}
-	if p.resendImmutable, err = requests(KindResendImmutable, "an update that sends its parent object but omits it resends the value Azure has", r.ResendImmutable); err != nil {
-		return err
-	}
-	for _, rule := range r.ResendImmutable {
-		if !slices.Contains(r.ForceNew, rule.Path) {
-			return fmt.Errorf("resend_immutable path %q is not in ForceNew", rule.Path)
-		}
-	}
 	if p.omitOnUpdate, err = requests(KindOmitOnUpdate, "is sent only on create", r.OmitOnUpdate); err != nil {
 		return err
 	}
 	if p.clearOnRemove, err = requests(KindClearOnRemove, "removing it from the configuration sends null to clear it", r.ClearOnRemove); err != nil {
 		return err
+	}
+	// An omitted value would decide whether a copy or clear applies, so the
+	// request rules' decisions would depend on their order.
+	for _, omit := range r.OmitOnUpdate {
+		for _, other := range append(slices.Clone(r.PreserveChildren), r.ClearOnRemove...) {
+			if overlaps(omit.Path, other.Path) {
+				return fmt.Errorf("omit_on_update path %q overlaps the request rule path %q", omit.Path, other.Path)
+			}
+		}
 	}
 	p.requiredOnCreate = nil
 	for _, rule := range r.RequiredOnCreate {
@@ -803,4 +801,9 @@ func (r *Registry) Plugins() []*Plugin {
 		return out[i].Versions.start() < out[j].Versions.start()
 	})
 	return out
+}
+
+// overlaps reports whether one of two flat paths is the other or under it.
+func overlaps(a, b string) bool {
+	return a == b || strings.HasPrefix(a, b+".") || strings.HasPrefix(b, a+".")
 }

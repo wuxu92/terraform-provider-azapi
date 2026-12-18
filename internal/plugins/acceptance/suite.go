@@ -23,6 +23,7 @@ package acceptance
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/Azure/terraform-provider-azapi/internal/acceptance"
@@ -110,7 +111,7 @@ type Suite struct {
 	// Type is the ARM type of the plugin the cases exercise, e.g.
 	// "Microsoft.KeyVault/vaults". The plugin is the declaration
 	// catalog.Services registers for it, so the cases test what the provider
-	// ships. The cases use its VerifiedThrough API version.
+	// ships. The cases run against each of its VerifiedVersions.
 	Type string
 	// Versions picks the declaration when the catalog declares several
 	// plugins for Type; the zero value requires exactly one.
@@ -234,25 +235,52 @@ func (s Suite) armType() string {
 	return s.plugin.Type
 }
 
-// version is the API version of the cases.
-func (s Suite) version() string {
-	return s.plugin.VerifiedThrough
+// versions are the API versions the cases run against: the plugin's
+// VerifiedVersions, oldest first.
+func (s Suite) versions() []string {
+	out := slices.Clone(s.plugin.VerifiedVersions)
+	slices.Sort(out)
+	return out
 }
+
+// version is the latest API version the plugin is verified with, which the
+// generated cases use.
+func (s Suite) version() string {
+	vs := s.versions()
+	if len(vs) == 0 {
+		return ""
+	}
+	return vs[len(vs)-1]
+}
+
+// tier is the subtest group a case runs in; its value is the subtest name.
+type tier string
+
+const (
+	tierGating    tier = "gating"
+	tierPlan      tier = "plan"
+	tierLifecycle tier = "lifecycle"
+	tierExpensive tier = "expensive"
+	tierOffline   tier = "offline"
+)
+
+// liveTiers are the tiers Run runs, in order.
+var liveTiers = []tier{tierGating, tierPlan, tierLifecycle, tierExpensive}
 
 // tier names the subtest group a case runs in. A "plan" case leaves no
 // resource of the suite's type: it plans, and Azure rejects the request its
 // off-half sends. It still creates the resource group and the resources of
 // the templates, e.g. a vault for a customer-managed key.
-func (c Case) tier() string {
+func (c Case) tier() tier {
 	switch {
 	case c.Offline != OnlineCase:
-		return "offline"
+		return tierOffline
 	case c.Expensive:
-		return "expensive"
+		return tierExpensive
 	case !c.Script.createsResource():
-		return "plan"
+		return tierPlan
 	}
-	return "lifecycle"
+	return tierLifecycle
 }
 
 // body returns a case body over the fixture envelope.

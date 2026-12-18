@@ -312,11 +312,11 @@ func storageAccountsSuite() acceptance.Suite {
 		flags("accessTierOnBlockBlobStorage", []string{"requirement:properties.accessTier"},
 			accountOf("BlockBlobStorage", "Premium_LRS", M{"accessTier": "Hot"}), `"BlockBlobStorage"`, acceptance.AzureRejects(`Values for request parameters are invalid: properties\.accessTier`)),
 		flags("hnsOnFileStorage", []string{"requirement:properties.isHnsEnabled"},
-			accountOf("FileStorage", "Premium_LRS", M{"isHnsEnabled": true}), `"FileStorage"`, acceptance.AzureRejects(`The value 'True' is not allowed for property isHnsEnabled`)),
+			accountOf("FileStorage", "Premium_LRS", M{"isHnsEnabled": true}), "FileStorage account", acceptance.AzureRejects(`The value 'True' is not allowed for property isHnsEnabled`)),
 		flags("nfsWithoutHns", []string{"requirement:properties.isNfsV3Enabled:hns"},
 			account(M{"isNfsV3Enabled": true, "supportsHttpsTrafficOnly": false, "networkAcls": acls(nil)}), "isHnsEnabled", acceptance.AzureRejects(`The value 'True' is not allowed for property isNfsv3Enabled`)),
-		flags("nfsOnPremiumStorageV2", []string{"requirement:properties.isNfsV3Enabled:account"},
-			accountOf("StorageV2", "Premium_LRS", M{"isHnsEnabled": true, "isNfsV3Enabled": true, "supportsHttpsTrafficOnly": false, "networkAcls": acls(nil)}),
+		flags("hnsOnPremiumStorageV2", []string{"requirement:properties.isHnsEnabled"},
+			accountOf("StorageV2", "Premium_LRS", M{"isHnsEnabled": true}),
 			"Premium_LRS StorageV2", acceptance.AzureRejects(`The value 'True' is not allowed for property isHnsEnabled`)),
 		flags("extendedGroupsWithoutNfs", []string{"requirement:properties.enableExtendedGroups:nfs"},
 			account(M{"enableExtendedGroups": true, "supportsHttpsTrafficOnly": false}), "isNfsV3Enabled", acceptance.AzureRejects(`The value 'True' is not allowed for property enableExtendedGroups`)),
@@ -364,7 +364,7 @@ func storageAccountsSuite() acceptance.Suite {
 
 		// Transitions of kind.
 		{
-			Name: "kindUnknownUntilApply", Rules: []string{"transition:kind"},
+			Name: "kindUnknownUntilApply", Rules: []string{"transition:kind:replace"},
 			Offline: acceptance.OfflineUnknownUntilApply,
 			Script: acceptance.ReplacesOnChange(account(M{}), M{"kind": plugins.Unknown, "properties": M{}}, acceptance.AzureRejects(accountInvalid)).
 				Saying("may change"),
@@ -380,18 +380,12 @@ func storageAccountsSuite() acceptance.Suite {
 			Script:  acceptance.KeepsInPlace(accountOf("Storage", "Standard_LRS", M{}), account(M{})),
 		},
 		{
-			Name: "kindChangeReplaces", Rules: []string{"transition:kind"},
+			Name: "kindChangeReplaces", Rules: []string{"transition:kind:replace"},
 			Script: acceptance.ReplacesOnChange(accountOf("StorageV2", "Premium_LRS", M{}), accountOf("BlockBlobStorage", "Premium_LRS", M{}),
 				acceptance.AzureRejects(`Values for request parameters are invalid: kind`)),
 		},
 
 		// Transitions of the immutability policy state.
-		{
-			Name: "immutabilityUnknownUntilApply", Rules: []string{"transition:properties.immutableStorageWithVersioning.immutabilityPolicy.state"},
-			Offline: acceptance.OfflineUnknownUntilApply,
-			Script: acceptance.KeepsInPlace(account(M{"immutableStorageWithVersioning": immutability("Locked")}),
-				account(M{"immutableStorageWithVersioning": immutability(plugins.Unknown)})),
-		},
 		{
 			// Azure sets the policy only on create: an update that adds it
 			// fails with PropertyIsImmutable. immutabilityStateUnknown creates
@@ -401,10 +395,10 @@ func storageAccountsSuite() acceptance.Suite {
 				"must be Disabled or Unlocked", acceptance.AzureRejects(`Disabled or Unlocked during account creation`)),
 		},
 		{
-			Name: "immutabilityUnlockReplaces", Rules: []string{"transition:properties.immutableStorageWithVersioning.immutabilityPolicy.state"},
+			Name: "immutabilityUnlockRejected", Rules: []string{"transition:properties.immutableStorageWithVersioning.immutabilityPolicy.state"},
 			Offline: acceptance.OfflineIrreversible,
-			Script: acceptance.ReplacesOnChange(account(M{"immutableStorageWithVersioning": immutability("Locked")}),
-				account(M{"immutableStorageWithVersioning": immutability("Unlocked")}), acceptance.AzureRejects(accountInvalid)),
+			Script: acceptance.RejectsChange(account(M{"immutableStorageWithVersioning": immutability("Locked")}),
+				account(M{"immutableStorageWithVersioning": immutability("Unlocked")}), "a locked policy is permanent", acceptance.AzureRejects(accountInvalid)),
 		},
 		{
 			Name: "immutabilityLockDisabled", Rules: []string{"transition:properties.immutableStorageWithVersioning.immutabilityPolicy.state"},

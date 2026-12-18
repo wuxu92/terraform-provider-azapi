@@ -548,16 +548,6 @@ func (r *AzapiResource) ValidateConfig(ctx context.Context, request resource.Val
 		if err := schemaValidate(config); err != nil {
 			response.Diagnostics.AddError("Invalid configuration", err.Error())
 		}
-		if a := r.activePlugin(resourceType, config.ResourcePlugin); a != nil {
-			// Validate the name the resource will get, including default naming.
-			model := *config
-			model.Name, _ = r.nameWithDefaultNaming(config.Name)
-			if doc, ok := pluginDocument(&model, config.Body, config.SensitiveBody); ok {
-				azureResourceType, apiVersion, _ := utils.GetAzureResourceTypeApiVersion(resourceType)
-				def, _ := azure.GetResourceDefinition(azureResourceType, apiVersion)
-				addPluginFindings(&response.Diagnostics, a, a.Validate(doc, def))
-			}
-		}
 	}
 }
 
@@ -712,7 +702,18 @@ func (r *AzapiResource) ModifyPlan(ctx context.Context, request resource.ModifyP
 		}
 		// suppress the change if the remote body is equal to the config body,
 		// unless a resource plugin rule clears a removed property
-		if !clears && reflect.DeepEqual(remoteBody, configBody) {
+		suppress := !clears && reflect.DeepEqual(remoteBody, configBody)
+		if suppress && !plan.ReplaceTriggersRefs.IsNull() && !reflect.DeepEqual(utils.UpdateObject(configBody, responseBody, option), configBody) {
+			// Only a resource plugin's drift rules make the bodies equal: they
+			// must not hide a change of replace_triggers_refs.
+			changed, err := replaceTriggersRefsChanged(plan.ReplaceTriggersRefs, state.Body, plan.Body)
+			if err != nil {
+				response.Diagnostics.AddError("Invalid body configuration", err.Error())
+				return
+			}
+			suppress = !changed
+		}
+		if suppress {
 			plan.Body = state.Body
 			plan.Type = state.Type
 		}
@@ -764,51 +765,20 @@ func (r *AzapiResource) ModifyPlan(ctx context.Context, request resource.ModifyP
 
 		// Check if any paths in replace_triggers_refs have changed
 		if state != nil && plan != nil && !plan.ReplaceTriggersRefs.IsNull() {
-			refPaths := make(map[string]string)
-			for pathIndex, refPath := range common.AsStringList(plan.ReplaceTriggersRefs) {
-				refPaths[fmt.Sprintf("%d", pathIndex)] = refPath
-			}
-
-			// read previous values from state
-			stateData, err := dynamic.ToJSON(state.Body)
+			changed, err := replaceTriggersRefsChanged(plan.ReplaceTriggersRefs, state.Body, plan.Body)
 			if err != nil {
-				response.Diagnostics.AddError("Invalid state body configuration", err.Error())
+				response.Diagnostics.AddError("Invalid body configuration", err.Error())
 				return
 			}
-			var stateModel interface{}
-			err = json.Unmarshal(stateData, &stateModel)
-			if err != nil {
-				response.Diagnostics.AddError("Invalid state body configuration", err.Error())
-				return
-			}
-			previousValues := flattenOutputJMES(stateModel, refPaths)
-
-			// read current values from plan
-			planData, err := dynamic.ToJSON(plan.Body)
-			if err != nil {
-				response.Diagnostics.AddError("Invalid plan body configuration", err.Error())
-				return
-			}
-			var planModel interface{}
-			err = json.Unmarshal(planData, &planModel)
-			if err != nil {
-				response.Diagnostics.AddError("Invalid plan body configuration", err.Error())
-				return
-			}
-			currentValues := flattenOutputJMES(planModel, refPaths)
-
-			// compare previous and current values
-			if !reflect.DeepEqual(previousValues, currentValues) {
+			if changed {
 				response.RequiresReplace.Append(path.Root("body"))
 			}
 		}
 	}
 
-	if a := r.activePlugin(plan.Type.ValueString(), config.ResourcePlugin); a != nil {
-		pluginPlanDiff(ctx, &response.Diagnostics, &response.RequiresReplace, request.Private, a, config, plan, state, ignoreBodyChanges)
-		if response.Diagnostics.HasError() {
-			return
-		}
+	r.pluginPlan(ctx, &response.Diagnostics, &response.RequiresReplace, request.Private, config, plan, state, ignoreBodyChanges)
+	if response.Diagnostics.HasError() {
+		return
 	}
 
 	if r.ProviderData.Features.EnablePreflight {
@@ -974,7 +944,11 @@ func (r *AzapiResource) CreateUpdate(ctx context.Context, requestConfig tfsdk.Co
 	plugin := r.activePlugin(plan.Type.ValueString(), config.ResourcePlugin)
 	var owned []string
 	if plugin != nil && !isNewResource {
-		owned, _ = pluginOwned(ctx, privateData)
+		var diags diag.Diagnostics
+		owned, diags = pluginOwned(ctx, privateData)
+		if diagnostics.Append(diags...); diagnostics.HasError() {
+			return
+		}
 	}
 	ignoreBodyChanges := common.AsStringList(config.IgnoreBodyChanges)
 	var existing interface{}
@@ -1929,4 +1903,33 @@ While processing an import request, the provider cannot determine which api-vers
 
 {{- end }}`)),
 	}
+}
+
+// replaceTriggersRefsChanged reports whether the values at the
+// replace_triggers_refs paths differ between the state and the planned body.
+func replaceTriggersRefsChanged(refs types.List, stateBody, planBody types.Dynamic) (bool, error) {
+	refPaths := make(map[string]string)
+	for pathIndex, refPath := range common.AsStringList(refs) {
+		refPaths[fmt.Sprintf("%d", pathIndex)] = refPath
+	}
+	values := func(body types.Dynamic) (interface{}, error) {
+		data, err := dynamic.ToJSON(body)
+		if err != nil {
+			return nil, err
+		}
+		var model interface{}
+		if err := json.Unmarshal(data, &model); err != nil {
+			return nil, err
+		}
+		return flattenOutputJMES(model, refPaths), nil
+	}
+	previousValues, err := values(stateBody)
+	if err != nil {
+		return false, fmt.Errorf("state body: %w", err)
+	}
+	currentValues, err := values(planBody)
+	if err != nil {
+		return false, fmt.Errorf("plan body: %w", err)
+	}
+	return !reflect.DeepEqual(previousValues, currentValues), nil
 }

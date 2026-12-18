@@ -19,7 +19,7 @@ type literalCheck interface {
 // (OneOfIgnoreCase, DelimitedOneOfIgnoreCase) that rejects a value def
 // declares, a KnownValues path where def declares no values, or a Defaults
 // value def does not accept. Paths cover every rule field, including the paths
-// conditions, message placeholders, UniqueBy keys and ListKeys read;
+// conditions, message placeholders and ListKeys read;
 // ForEach-relative paths resolve under the array.
 func (p *Plugin) Resolve(def *aztypes.ResourceType) []error {
 	var errs []error

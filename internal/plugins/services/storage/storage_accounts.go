@@ -13,10 +13,10 @@ func StorageAccounts() plugins.Plugin {
 	// Only these kinds have an access tier.
 	hasAccessTier := plugins.OneOf("kind", "BlobStorage", "FileStorage", "StorageV2")
 	return plugins.Plugin{
-		Type:            "Microsoft.Storage/storageAccounts",
-		Versions:        plugins.From("2023-05-01"),
-		Enforce:         true,
-		VerifiedThrough: "2025-06-01",
+		Type:             "Microsoft.Storage/storageAccounts",
+		Versions:         plugins.From("2023-05-01"),
+		Enforce:          true,
+		VerifiedVersions: []string{"2025-06-01"},
 		Rules: plugins.Rules{
 			Validate: map[string][]plugins.Check{
 				"properties.networkAcls.ipRules[].value":                  {plugins.IPv4OrCIDR(plugins.MaxPrefix(30), plugins.PublicOnly())},
@@ -71,10 +71,13 @@ func StorageAccounts() plugins.Plugin {
 					Message: "cannot be set when `kind` is \"{kind}\": it is only available for kinds [BlobStorage, FileStorage, StorageV2]",
 				},
 				{
-					Path:    "properties.isHnsEnabled",
-					When:    plugins.Equal("properties.isHnsEnabled", true),
-					Then:    plugins.OneOf("kind", "BlobStorage", "BlockBlobStorage", "StorageV2"),
-					Message: "cannot be true when `kind` is \"{kind}\": hierarchical namespace is only available for kinds [BlobStorage, BlockBlobStorage, StorageV2]",
+					Path: "properties.isHnsEnabled",
+					When: plugins.Equal("properties.isHnsEnabled", true),
+					Then: plugins.Or(
+						plugins.OneOf("kind", "BlockBlobStorage"),
+						plugins.And(plugins.HasPrefix("sku.name", "Standard_"), plugins.OneOf("kind", "BlobStorage", "StorageV2")),
+					),
+					Message: "cannot be true for a {sku.name} {kind} account: hierarchical namespace needs a Standard BlobStorage or StorageV2 account, or a BlockBlobStorage account",
 				},
 				{
 					ID:      "requirement:properties.isNfsV3Enabled:hns",
@@ -82,16 +85,6 @@ func StorageAccounts() plugins.Plugin {
 					When:    plugins.Equal("properties.isNfsV3Enabled", true),
 					Then:    plugins.Equal("properties.isHnsEnabled", true),
 					Message: "cannot be true unless `properties.isHnsEnabled` is true",
-				},
-				{
-					ID:   "requirement:properties.isNfsV3Enabled:account",
-					Path: "properties.isNfsV3Enabled",
-					When: plugins.Equal("properties.isNfsV3Enabled", true),
-					Then: plugins.Or(
-						plugins.And(plugins.HasPrefix("sku.name", "Standard_"), plugins.OneOf("kind", "StorageV2")),
-						plugins.And(plugins.HasPrefix("sku.name", "Premium_"), plugins.OneOf("kind", "BlockBlobStorage")),
-					),
-					Message: "cannot be true for a {sku.name} {kind} account: NFSv3 needs a Standard StorageV2 or a Premium BlockBlobStorage account",
 				},
 				{
 					ID:      "requirement:properties.enableExtendedGroups:nfs",
@@ -142,8 +135,12 @@ func StorageAccounts() plugins.Plugin {
 					Message: "cannot be Microsoft.Keyvault for a {sku.name} {kind} account: customer-managed keys need a StorageV2 account or a Premium account",
 				},
 				{
-					Path:    "properties.encryption.identity.userAssignedIdentity",
-					When:    plugins.Present("properties.encryption.identity.userAssignedIdentity"),
+					Path: "properties.encryption.identity.userAssignedIdentity",
+					// Azure reads the identity only for customer-managed keys.
+					When: plugins.And(
+						plugins.Present("properties.encryption.identity.userAssignedIdentity"),
+						plugins.Equal("properties.encryption.keySource", "Microsoft.Keyvault"),
+					),
 					Then:    plugins.OneOf("identity.type", "UserAssigned", "SystemAssigned,UserAssigned", "SystemAssigned, UserAssigned"),
 					Message: "requires `identity.type` to include UserAssigned, got \"{identity.type}\"",
 				},
@@ -172,8 +169,11 @@ func StorageAccounts() plugins.Plugin {
 					{To: plugins.IsUnknownValue, Outcome: plugins.Allow},
 					{From: plugins.Unset, To: plugins.IsNot("Disabled", "Unlocked"), Outcome: plugins.Reject,
 						Message: "must be Disabled or Unlocked when the policy is first set, got \"{to}\"; set Unlocked first, then Locked"},
-					{From: plugins.Is("Locked"), Outcome: plugins.Replace,
-						Message: "cannot change from Locked to {to} in place, so the resource must be replaced"},
+					// A locked policy cannot be changed, and an account holding
+					// data under it cannot be deleted either, so replacing the
+					// account would not help.
+					{From: plugins.Is("Locked"), Outcome: plugins.Reject,
+						Message: "cannot change from Locked to {to}: a locked policy is permanent"},
 					{From: plugins.IsNot("Unlocked"), To: plugins.Is("Locked"), Outcome: plugins.Reject,
 						Message: "cannot change from {from} to Locked: only an Unlocked policy can be locked"},
 				},

@@ -74,20 +74,10 @@ func explicitNull(doc map[string]any, p path) bool {
 	return ok && v == nil
 }
 
-// parentPresent reports whether doc has the object that holds p's last segment.
-func parentPresent(doc map[string]any, p path) bool {
-	if len(p) == 1 {
-		return doc != nil
-	}
-	_, ok := lookupValue(doc, p[:len(p)-1]).(map[string]any)
-	return ok
-}
-
 // PutNeedsRemote reports whether PreparePut would read Put.Remote for an
-// update of body: a PreserveChildren path body omits, a ResendImmutable path
-// whose parent body has but whose value it omits, an owned ClearOnRemove path
-// body omits, or a SendChanges OmitOnUpdate path body sets. skip reports rule
-// IDs that do not apply; nil skips none.
+// update of body: a PreserveChildren path body omits, an owned ClearOnRemove
+// path body omits, or a SendChanges OmitOnUpdate path body sets. skip reports
+// rule IDs that do not apply; nil skips none.
 func (p *Plugin) PutNeedsRemote(body map[string]any, owned []string, skip func(id string) bool) bool {
 	for _, r := range p.omitOnUpdate {
 		if r.SendChanges && !skipped(skip, r.id) && !absent(body, r.path) {
@@ -100,7 +90,7 @@ func (p *Plugin) PutNeedsRemote(body map[string]any, owned []string, skip func(i
 // unchanged reports whether v, the value an update sends at r's path, is the
 // same as the value Azure has in remote, or Rules.Defaults when remote lacks
 // it. Without remote it is not known, and v counts as changed.
-func (p *Plugin) unchanged(r requestRule, v any, remote map[string]any) bool {
+func (p *Plugin) unchanged(r requestRule, v any, remote map[string]any, skip func(string) bool) bool {
 	if remote == nil {
 		return false
 	}
@@ -108,7 +98,7 @@ func (p *Plugin) unchanged(r requestRule, v any, remote map[string]any) bool {
 	if have == nil {
 		have = jsonValue(p.Rules.Defaults[r.Path])
 	}
-	return have != nil && p.same(r.Path, v, have)
+	return have != nil && p.same(r.Path, v, have, func(id string) bool { return skipped(skip, id) })
 }
 
 // remoteEdits returns the update rules that copy or clear values Azure has.
@@ -116,11 +106,6 @@ func (p *Plugin) remoteEdits(body map[string]any, owned []string, skip func(stri
 	var out []requestRule
 	for _, r := range p.preserveChildren {
 		if !skipped(skip, r.id) && absent(body, r.path) {
-			out = append(out, r)
-		}
-	}
-	for _, r := range p.resendImmutable {
-		if !skipped(skip, r.id) && absent(body, r.path) && parentPresent(body, r.path) {
 			out = append(out, r)
 		}
 	}
@@ -149,137 +134,129 @@ func skipped(skip func(string) bool, id string) bool {
 	return skip != nil && skip(id)
 }
 
+// requestEdit is one edit the request rules make to a request body.
+type requestEdit struct {
+	id, raw string
+	path    path
+	// apply is false for an edit decided without the values Azure has: it is
+	// reported at plan time, but its value is not known.
+	apply bool
+	// remove deletes the value at path; otherwise value is set there.
+	remove  bool
+	value   any
+	message string
+}
+
+// requestEdits decides the edits the request rules make to body, the request
+// for a create or, with update, an update. It is the single decision behind
+// PreparePut and PlannedEdits. remote is the resource as Azure has it before
+// an update; known is false at plan time, when it is not available: the
+// edits that need it are then decided on body alone, as edits that may
+// happen. owned is as Put.Owned, writable as Put.Writable, skip as for
+// PreparePut.
+func (p *Plugin) requestEdits(body map[string]any, update bool, remote map[string]any, known bool, owned []string,
+	writable func(map[string]any) map[string]any, skip func(string) bool) []requestEdit {
+	var out []requestEdit
+	add := func(r requestRule, e requestEdit) {
+		e.id, e.raw, e.path = r.id, r.Path, r.path
+		out = append(out, e)
+	}
+	if !update {
+		s := scope{doc: body, fallback: p.fallback(Diff{})}
+		for _, r := range p.requiredOnCreate {
+			if skipped(skip, r.id) || !absent(body, r.path) {
+				continue
+			}
+			if holds, k := r.When.holds(s); !k || !holds {
+				continue
+			}
+			out = append(out, requestEdit{id: r.id, raw: r.Path, path: r.path, apply: true, value: r.Value,
+				message: fmt.Sprintf("is omitted, so the create request sends %s, which the API requires", display(r.Value))})
+		}
+		return out
+	}
+	for _, r := range p.omitOnUpdate {
+		v := lookupValue(body, r.path)
+		switch {
+		case skipped(skip, r.id):
+		case explicitNull(body, r.path):
+			// A null sets nothing, and sending it can be rejected as a
+			// change like any other value: omitting it is always safe.
+			add(r, requestEdit{apply: true, remove: true, message: "is null, so the update request omits it"})
+		case v == nil:
+		case !r.SendChanges:
+			add(r, requestEdit{apply: true, remove: true, message: "is sent only on create, so the update request omits it"})
+		case !known:
+			add(r, requestEdit{message: "is sent on update only when it differs from the value Azure has, so the update request omits it unless it changes"})
+		case p.unchanged(r, v, remote, skip):
+			add(r, requestEdit{apply: true, remove: true, message: "is the same as the value Azure has, so the update request omits it"})
+		}
+	}
+	if known && remote == nil {
+		return out
+	}
+	for _, r := range p.remoteEdits(body, owned, skip) {
+		e := requestEdit{message: "is omitted, so the update request resends the value Azure has, keeping it"}
+		if r.kind == KindClearOnRemove {
+			e.message = "was removed from the configuration, so the update request sends null to clear the value Azure has"
+		}
+		if known {
+			v := lookupValue(remote, r.path)
+			if v == nil {
+				continue
+			}
+			if r.kind == KindPreserveChildren {
+				if writable != nil {
+					doc := map[string]any{}
+					r.path.set(doc, v)
+					if v = lookupValue(writable(doc), r.path); v == nil {
+						continue
+					}
+				}
+				e.value = v
+			}
+			e.apply = true
+		}
+		add(r, e)
+	}
+	return out
+}
+
 // PreparePut applies the request rules to put.Body:
 //
 //   - On update, OmitOnUpdate deletes its paths: an explicit null always, and
-//     a SendChanges value only when it is the same as in put.Remote. Then with put.Remote
-//     PreserveChildren copies an omitted value from Azure (creating missing
-//     objects and keeping only writable properties), ResendImmutable copies an
-//     omitted value whose parent the request has, and ClearOnRemove sends null
-//     for an owned path the request omits while Azure has a value.
+//     a SendChanges value only when it is the same as in put.Remote. Then with
+//     put.Remote PreserveChildren copies an omitted value from Azure (creating
+//     missing objects and keeping only writable properties), and
+//     ClearOnRemove sends null for an owned path the request omits while
+//     Azure has a value.
 //   - On create, RequiredOnCreate sends its value when the request omits it.
 //
 // It returns the edits it made, one finding per path. skip reports rule IDs
 // that do not apply; nil skips none.
 func (p *Plugin) PreparePut(put *Put, skip func(id string) bool) []Finding {
 	var edits []Finding
-	edit := func(id, raw, message string) {
-		edits = append(edits, Finding{Rule: id, Path: raw, Message: message, Severity: Warning})
-	}
-	if !put.Update {
-		s := scope{doc: put.Body, fallback: p.fallback(Diff{})}
-		for _, r := range p.requiredOnCreate {
-			if skipped(skip, r.id) || !absent(put.Body, r.path) {
-				continue
-			}
-			if holds, known := r.When.holds(s); !known || !holds {
-				continue
-			}
-			r.path.set(put.Body, r.Value)
-			edit(r.id, r.Path, "was omitted, so the request sends "+display(r.Value))
+	for _, e := range p.requestEdits(put.Body, put.Update, put.Remote, true, put.Owned, put.Writable, skip) {
+		if e.remove {
+			e.path.delete(put.Body)
+		} else {
+			e.path.set(put.Body, e.value)
 		}
-		return edits
-	}
-	for _, r := range p.omitOnUpdate {
-		v := lookupValue(put.Body, r.path)
-		switch {
-		case skipped(skip, r.id):
-			continue
-		case explicitNull(put.Body, r.path):
-			// A null sets nothing, and sending it can be rejected as a
-			// change like any other value: omitting it is always safe.
-			r.path.delete(put.Body)
-			edit(r.id, r.Path, "is null, so the update omits it")
-			continue
-		case v == nil:
-			continue
-		}
-		if r.SendChanges {
-			if !p.unchanged(r, v, put.Remote) {
-				continue
-			}
-			r.path.delete(put.Body)
-			edit(r.id, r.Path, "is the same as the value Azure has, so the update omits it")
-			continue
-		}
-		r.path.delete(put.Body)
-		edit(r.id, r.Path, "is sent only on create, so the update omits it")
-	}
-	if put.Remote == nil {
-		return edits
-	}
-	for _, r := range p.remoteEdits(put.Body, put.Owned, skip) {
-		v := lookupValue(put.Remote, r.path)
-		if v == nil {
-			continue
-		}
-		switch r.kind {
-		case KindClearOnRemove:
-			r.path.set(put.Body, nil)
-			edit(r.id, r.Path, "was removed from the configuration, so the update sends null to clear it")
-		case KindPreserveChildren:
-			if put.Writable != nil {
-				doc := map[string]any{}
-				r.path.set(doc, v)
-				v = lookupValue(put.Writable(doc), r.path)
-				if v == nil {
-					continue
-				}
-			}
-			r.path.set(put.Body, v)
-			edit(r.id, r.Path, "was omitted, so the update resends the value Azure has")
-		default:
-			r.path.set(put.Body, v)
-			edit(r.id, r.Path, "was omitted, so the update resends the value Azure has, which the API requires")
-		}
+		edits = append(edits, Finding{Rule: e.id, Path: e.raw, Message: e.message, Severity: Warning})
 	}
 	return edits
 }
 
 // PlannedEdits returns the request edits PreparePut is expected to make for
-// the planned document, as warning findings for the plan: it cannot see the
-// values Azure has, so it reports the edits that copy or clear them, and the
-// omission of a SendChanges value, whenever their condition on the planned
-// document holds. owned is as Put.Owned; skip as for PreparePut.
+// the planned document, as warning findings for the plan. It decides them as
+// PreparePut does, but cannot see the values Azure has: it reports the edits
+// that copy or clear them, and the omission of a SendChanges value, whenever
+// their condition on the planned document holds. owned is as Put.Owned; skip
+// as for PreparePut.
 func (p *Plugin) PlannedEdits(planned map[string]any, update bool, owned []string, skip func(id string) bool) []Finding {
 	var out []Finding
-	add := func(id, raw, message string) {
-		out = append(out, Finding{Rule: id, Path: raw, Message: message, Severity: Warning})
-	}
-	if !update {
-		s := scope{doc: planned, fallback: p.fallback(Diff{})}
-		for _, r := range p.requiredOnCreate {
-			if skipped(skip, r.id) || !absent(planned, r.path) {
-				continue
-			}
-			if holds, known := r.When.holds(s); known && holds {
-				add(r.id, r.Path, fmt.Sprintf("is omitted, so the create request sends %s, which the API requires", display(r.Value)))
-			}
-		}
-		return out
-	}
-	for _, r := range p.omitOnUpdate {
-		v := lookupValue(planned, r.path)
-		switch {
-		case skipped(skip, r.id):
-		case explicitNull(planned, r.path):
-			add(r.id, r.Path, "is null, so the update request omits it")
-		case v == nil || IsUnknown(v):
-		case r.SendChanges:
-			add(r.id, r.Path, "is sent on update only when it differs from the value Azure has, so the update request omits it unless it changes")
-		default:
-			add(r.id, r.Path, "is sent only on create, so the update request omits it")
-		}
-	}
-	for _, r := range p.remoteEdits(planned, owned, skip) {
-		switch r.kind {
-		case KindClearOnRemove:
-			add(r.id, r.Path, "was removed from the configuration, so the update request sends null to clear the value Azure has")
-		case KindPreserveChildren:
-			add(r.id, r.Path, "is omitted, so the update request resends the value Azure has, keeping it")
-		default:
-			add(r.id, r.Path, "is omitted, so the update request resends the value Azure has, which the API requires")
-		}
+	for _, e := range p.requestEdits(planned, update, nil, false, owned, nil, skip) {
+		out = append(out, Finding{Rule: e.id, Path: e.raw, Message: e.message, Severity: Warning})
 	}
 	return out
 }
@@ -288,10 +265,11 @@ func (p *Plugin) PlannedEdits(planned map[string]any, update bool, owned []strin
 // keep after a successful create or update and pass as Put.Owned next time.
 // Only a value the configuration set can later be cleared by removing it: a
 // value set outside Terraform, or brought in by import, is never cleared.
-func (p *Plugin) OwnedPaths(body map[string]any) []string {
+// skip is as for PreparePut: a disabled rule owns nothing.
+func (p *Plugin) OwnedPaths(body map[string]any, skip func(id string) bool) []string {
 	var out []string
 	for _, r := range p.clearOnRemove {
-		if !absent(body, r.path) {
+		if !skipped(skip, r.id) && !absent(body, r.path) {
 			out = append(out, r.Path)
 		}
 	}

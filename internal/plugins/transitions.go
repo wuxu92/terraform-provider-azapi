@@ -71,20 +71,6 @@ type ChangeMatch func(prior, planned ValueState) bool
 // Decreased matches a number that gets smaller.
 var Decreased = numberChange(LessThan)
 
-// Increased matches a number that gets larger.
-var Increased = numberChange(GreaterThan)
-
-// Downgrade matches a string that moves earlier in order, ignoring case, e.g.
-// Downgrade("Basic", "Standard", "Premium"). Values not in order never match.
-func Downgrade(order ...string) ChangeMatch {
-	return rankChange(order, LessThan)
-}
-
-// Upgrade matches a string that moves later in order, ignoring case.
-func Upgrade(order ...string) ChangeMatch {
-	return rankChange(order, GreaterThan)
-}
-
 // numberChange matches a number whose planned value compares to its prior
 // value with op.
 func numberChange(op Op) ChangeMatch {
@@ -92,25 +78,6 @@ func numberChange(op Op) ChangeMatch {
 		a, okA := prior.Raw.(float64)
 		b, okB := planned.Raw.(float64)
 		return okA && okB && op.apply(b, a)
-	}
-}
-
-// rankChange matches a string whose planned position in order compares to its
-// prior position with op. Values not in order never match.
-func rankChange(order []string, op Op) ChangeMatch {
-	rank := func(s ValueState) int {
-		if v, ok := s.Raw.(string); ok {
-			for i, o := range order {
-				if strings.EqualFold(v, o) {
-					return i
-				}
-			}
-		}
-		return -1
-	}
-	return func(prior, planned ValueState) bool {
-		from, to := rank(prior), rank(planned)
-		return from >= 0 && to >= 0 && op.apply(float64(to), float64(from))
 	}
 }
 
@@ -167,11 +134,6 @@ func NoDecrease(outcome Outcome, message string) Transition {
 	return Transition{Change: Decreased, Outcome: outcome, Message: message}
 }
 
-// NoDowngrade applies outcome to a string that moves earlier in order.
-func NoDowngrade(order []string, outcome Outcome, message string) Transition {
-	return Transition{Change: Downgrade(order...), Outcome: outcome, Message: message}
-}
-
 func (t Transition) validate() error {
 	switch t.Outcome {
 	case Allow:
@@ -193,17 +155,22 @@ func (t Transition) matches(prior, planned ValueState) bool {
 }
 
 type transitionRule struct {
-	raw         string
-	path        path
-	transitions []Transition
+	// id is the rule ID of the Reject and Warn outcomes, replaceID that of the
+	// Replace outcomes; each is empty when the path has no such outcome.
+	id, replaceID string
+	raw           string
+	path          path
+	transitions   []Transition
 }
 
 // check applies the first transition matching the change of the property, or
-// allows the change when none matches. Nothing is checked when the property is
-// unchanged (see Plugin.same), absent from both sides, Hidden, or when the
-// value Azure has is not known (see Plugin.priorSide). A removal is a planned
-// side that omits a property the previous configuration set.
-func (r transitionRule) check(p *Plugin, d Diff, out *DiffResult) {
+// allows the change when none matches. A matching outcome whose rule skip
+// reports reports nothing. Nothing is checked when the property is unchanged
+// (see Plugin.same), absent from both sides, Hidden, or when the value Azure
+// has is not known (see Plugin.priorSide); a planned value is not compared
+// with a prior one known only to be set (see presenceOnly). A removal is a
+// planned side that omits a property the previous configuration set.
+func (r transitionRule) check(p *Plugin, d Diff, skip func(id string) bool, out *DiffResult) {
 	plannedValue := lookupValue(d.Planned, r.path)
 	if IsHidden(plannedValue) {
 		return
@@ -218,7 +185,7 @@ func (r transitionRule) check(p *Plugin, d Diff, out *DiffResult) {
 	switch {
 	case planned.Unknown:
 	case planned.Set:
-		if prior.Set && p.same(r.raw, planned.Raw, prior.Raw) {
+		if prior.Set && (presenceOnly(d, r.path) || p.same(r.raw, planned.Raw, prior.Raw, skip)) {
 			return
 		}
 	case prior.Set && lookupValue(d.Prior, r.path) != nil:
@@ -230,15 +197,22 @@ func (r transitionRule) check(p *Plugin, d Diff, out *DiffResult) {
 		if !t.matches(prior, planned) {
 			continue
 		}
-		finding := Finding{Rule: KindTransition.ID(r.raw), Path: r.raw,
+		finding := Finding{Rule: r.id, Path: r.raw,
 			Message: strings.NewReplacer("{from}", prior.Value, "{to}", planned.Value).Replace(t.Message)}
 		switch t.Outcome {
-		case Reject:
-			out.Findings = append(out.Findings, finding)
-		case Warn:
-			finding.Severity = Warning
+		case Reject, Warn:
+			if skip(r.id) {
+				return
+			}
+			if t.Outcome == Warn {
+				finding.Severity = Warning
+			}
 			out.Findings = append(out.Findings, finding)
 		case Replace:
+			if skip(r.replaceID) {
+				return
+			}
+			finding.Rule = r.replaceID
 			out.Replace = append(out.Replace, finding)
 		}
 		return

@@ -10,15 +10,15 @@ import (
 
 const thingsType = "Microsoft.Test/things"
 
-// policyPlugin is an enforced plugin verified through 2024-01-01 with one rule
+// policyPlugin is an enforced plugin verified with 2023-01-01 with one rule
 // of every effect.
 func policyPlugin(t *testing.T) *plugins.Plugin {
 	t.Helper()
 	return mustRegistry(t, plugins.Plugin{
-		Type:            thingsType,
-		Versions:        plugins.From("2020-01-01"),
-		Enforce:         true,
-		VerifiedThrough: "2024-01-01",
+		Type:             thingsType,
+		Versions:         plugins.From("2020-01-01"),
+		Enforce:          true,
+		VerifiedVersions: []string{"2023-01-01"},
 		Rules: plugins.Rules{
 			Validate:         map[string][]plugins.Check{"name": {plugins.StringLength(3, 5)}},
 			ForceNew:         []string{"properties.zone"},
@@ -33,7 +33,7 @@ var (
 		Prior:   props(map[string]any{"zone": "1"}),
 		Planned: props(map[string]any{"zone": "2"}),
 	}
-	allowAll = plugins.Policy{Enabled: true, Allowed: map[string][]plugins.Effect{
+	allowAll = plugins.Policy{Enabled: true, Enforced: []string{"MICROSOFT.TEST/things"}, Allowed: map[string][]plugins.Effect{
 		"microsoft.test/THINGS": {plugins.EffectReplace, plugins.EffectRequest, plugins.EffectDrift},
 	}}
 )
@@ -115,17 +115,34 @@ func TestActivateDenied(t *testing.T) {
 		t.Error("allowed drift equivalence did not run")
 	}
 
-	// A newer API version than VerifiedThrough runs nothing but diagnostics,
-	// and its Error findings are warnings.
-	newer := plugins.Activate(p, "2025-01-01", allowAll, plugins.ModeFull)
-	if newer.Enforced() {
-		t.Error("newer version: Enforced = true")
+	// An API version the plugin is not verified with, older or newer, runs
+	// nothing but diagnostics, and its Error findings are warnings.
+	for _, version := range []string{"2022-01-01", "2025-01-01"} {
+		other := plugins.Activate(p, version, allowAll, plugins.ModeFull)
+		if other.Enforced() || other.Verified() {
+			t.Errorf("%s: Enforced = %v, Verified = %v, want neither", version, other.Enforced(), other.Verified())
+		}
+		if len(other.Denied()) != 3 || !strings.Contains(other.Denied()[0].Message, "2023-01-01") {
+			t.Errorf("%s: Denied = %+v, want every effect denied naming the verified version", version, other.Denied())
+		}
+		if got := other.PlanDiff(zoneChange).Replace; len(got) != 0 {
+			t.Errorf("%s: Replace = %+v, want none", version, got)
+		}
 	}
-	if len(newer.Denied()) != 3 || !strings.Contains(newer.Denied()[0].Message, "2024-01-01") {
-		t.Errorf("newer version: Denied = %+v, want every effect denied naming VerifiedThrough", newer.Denied())
+}
+
+// TestActivateNotEnforced checks that a verified plugin's errors are
+// warnings unless the policy lists the type in Enforced, while its effects
+// still run.
+func TestActivateNotEnforced(t *testing.T) {
+	pol := allowAll
+	pol.Enforced = nil
+	a := plugins.Activate(policyPlugin(t), "2023-01-01", pol, plugins.ModeFull)
+	if a.Enforced() || !a.Verified() {
+		t.Errorf("Enforced = %v, Verified = %v, want verified but not enforced", a.Enforced(), a.Verified())
 	}
-	if got := newer.PlanDiff(zoneChange).Replace; len(got) != 0 {
-		t.Errorf("newer version: Replace = %+v, want none", got)
+	if got := a.PlanDiff(zoneChange).Replace; len(got) != 1 {
+		t.Errorf("Replace = %+v, want the zone replacement", got)
 	}
 }
 
@@ -151,19 +168,50 @@ func TestPolicyValidate(t *testing.T) {
 		Allowed:  map[string][]plugins.Effect{"microsoft.test/things": {plugins.EffectReplace}},
 		Disabled: map[string][]string{thingsType: {"force_new:properties.zone"}},
 	}
-	if errs := valid.Validate(r); len(errs) != 0 {
-		t.Errorf("valid policy: %v", errs)
+	if warnings, errs := valid.Validate(r); len(warnings) != 0 || len(errs) != 0 {
+		t.Errorf("valid policy: warnings %v, errors %v", warnings, errs)
 	}
-	cases := map[string]plugins.Policy{
-		"unknown allowed type":  {Allowed: map[string][]plugins.Effect{"Microsoft.Test/others": {plugins.EffectReplace}}},
-		"unknown effect":        {Allowed: map[string][]plugins.Effect{thingsType: {"teleport"}}},
-		"diagnostics effect":    {Allowed: map[string][]plugins.Effect{thingsType: {plugins.EffectDiagnostics}}},
-		"unknown disabled type": {Disabled: map[string][]string{"Microsoft.Test/others": {"force_new:properties.zone"}}},
-		"unknown rule ID":       {Disabled: map[string][]string{thingsType: {"force_new:properties.other"}}},
+	// An unknown type only warns, so a configuration stays valid across
+	// provider versions that add or remove plugins; a mistake that could
+	// leave a rule running or grant the wrong effect is an error.
+	cases := map[string]struct {
+		pol            plugins.Policy
+		warnings, errs int
+	}{
+		"unknown enforced type": {plugins.Policy{Enforced: []string{"Microsoft.Test/others"}}, 1, 0},
+		"unknown allowed type":  {plugins.Policy{Allowed: map[string][]plugins.Effect{"Microsoft.Test/others": {plugins.EffectReplace}}}, 1, 0},
+		"unknown disabled type": {plugins.Policy{Disabled: map[string][]string{"Microsoft.Test/others": {"force_new:properties.zone"}}}, 1, 0},
+		"unknown effect":        {plugins.Policy{Allowed: map[string][]plugins.Effect{thingsType: {"teleport"}}}, 0, 1},
+		"diagnostics effect":    {plugins.Policy{Allowed: map[string][]plugins.Effect{thingsType: {plugins.EffectDiagnostics}}}, 0, 1},
+		"unknown rule ID":       {plugins.Policy{Disabled: map[string][]string{thingsType: {"force_new:properties.other"}}}, 0, 1},
+		"duplicate enforced":    {plugins.Policy{Enforced: []string{thingsType, "microsoft.test/things"}}, 0, 1},
+		"duplicate allowed": {plugins.Policy{Allowed: map[string][]plugins.Effect{
+			thingsType: {plugins.EffectReplace}, "microsoft.test/things": {plugins.EffectDrift},
+		}}, 0, 1},
+		"duplicate disabled": {plugins.Policy{Disabled: map[string][]string{
+			thingsType: {"force_new:properties.zone"}, "MICROSOFT.TEST/THINGS": nil,
+		}}, 0, 1},
 	}
-	for name, pol := range cases {
-		if errs := pol.Validate(r); len(errs) != 1 {
-			t.Errorf("%s: errors %v, want one", name, errs)
+	for name, c := range cases {
+		warnings, errs := c.pol.Validate(r)
+		if len(warnings) != c.warnings || len(errs) != c.errs {
+			t.Errorf("%s: warnings %v, errors %v, want %d and %d", name, warnings, errs, c.warnings, c.errs)
+		}
+	}
+}
+
+// TestPolicyLookupDeterministic checks that a policy listing a type twice in
+// different case resolves to the exact match every time.
+func TestPolicyLookupDeterministic(t *testing.T) {
+	p := policyPlugin(t)
+	pol := plugins.Policy{Enabled: true, Disabled: map[string][]string{
+		thingsType:              {"force_new:properties.zone"},
+		"microsoft.test/THINGS": nil,
+		"MICROSOFT.TEST/things": nil,
+	}, Allowed: map[string][]plugins.Effect{thingsType: plugins.Effects}}
+	for range 50 {
+		if got := plugins.Activate(p, "2023-01-01", pol, plugins.ModeFull).PlanDiff(zoneChange).Replace; len(got) != 0 {
+			t.Fatalf("Replace = %+v, want the exact-case entry to disable the rule", got)
 		}
 	}
 }

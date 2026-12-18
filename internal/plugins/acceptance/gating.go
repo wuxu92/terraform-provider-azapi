@@ -20,8 +20,9 @@ const (
 	gatesOut gatingOutcome = iota
 	// reportsError: the plugin's error fails the plan.
 	reportsError
-	// reportsUnverified: the plugin is not verified for the API version,
-	// so its error is a warning and the plan continues.
+	// reportsUnverified: the plugin is not verified for the API version, or
+	// the type is not in enforced_types, so its error is a warning and the
+	// plan continues.
 	reportsUnverified
 	// failsPolicy: the provider rejects its resource_plugins block.
 	failsPolicy
@@ -54,34 +55,41 @@ func (gv gatingVariant) planned(s Suite) M {
 // gatingVariants are the variants for the suite's plugin. The registry is
 // the suite's: a variant whose API version no plugin covers gates out.
 func (s Suite) gatingVariants(r *plugins.Registry) []gatingVariant {
-	through := s.plugin.VerifiedThrough
+	latest := s.version()
 	unknownRule := ruleOff(gatingRule)
 	unknownRule.mode = ""
 	noEffects := on()
 	noEffects.noEffects = true
+	// Without a resource_plugins block, the environment variable decides;
+	// plugins it enables enforce no type.
+	noBlock := gatingVariant{label: "no resource_plugins block", toggle: toggle{noBlock: true}, outcome: gatesOut}
+	if envEnabled() {
+		noBlock.outcome = reportsUnverified
+	}
 	out := []gatingVariant{
 		{label: "plugins disabled", toggle: toggle{pluginsOff: true}, outcome: gatesOut},
+		noBlock,
 		{label: "resource_plugin = off", toggle: toggle{mode: plugins.ModeOff}, outcome: gatesOut},
 		{label: "resource_plugin inherited", toggle: toggle{}, outcome: reportsError},
+		{label: "the type not in enforced_types", toggle: toggle{unenforced: true}, outcome: reportsUnverified},
 		{label: "an unknown disabled rule", toggle: unknownRule, outcome: failsPolicy},
 	}
-	p := r.Lookup(s.plugin.Type, through)
+	p := r.Lookup(s.plugin.Type, latest)
 	effects := p != nil && slices.ContainsFunc(p.RuleInfos(), func(info plugins.RuleInfo) bool {
 		return info.Effect != plugins.EffectDiagnostics
 	})
 	if effects {
 		out = append(out, gatingVariant{label: "no allowed_effects", toggle: noEffects, outcome: reportsError})
-		// Terraform stops at Gating's error before the plan, which reports
-		// the effects that do not run; a valid body shows the warning.
+		// The warning naming the effects that do not run, on a valid body.
 		if body := s.validBody(); body != nil {
 			out = append(out, gatingVariant{label: "no allowed_effects and a valid body", toggle: noEffects, body: body,
 				outcome: plansClean, denied: "resource_plugins.allowed_effects does not allow"})
 		}
 	}
-	if v := s.laterVersion(r); v != "" {
-		gv := gatingVariant{label: "API version " + v + " after VerifiedThrough", toggle: on(), version: v, outcome: reportsUnverified}
+	if v := s.unverifiedVersion(r); v != "" {
+		gv := gatingVariant{label: "unverified API version " + v, toggle: on(), version: v, outcome: reportsUnverified}
 		if effects {
-			gv.denied = fmt.Sprintf("the plugin is verified through API version %s only", through)
+			gv.denied = fmt.Sprintf("the plugin is verified with API versions %s only", strings.Join(s.plugin.VerifiedVersions, ", "))
 		}
 		out = append(out, gv)
 	}
@@ -109,13 +117,12 @@ func (s Suite) validBody() M {
 	return nil
 }
 
-// laterVersion is the earliest stable API version with an embedded schema
-// that is later than the plugin's VerifiedThrough and that the plugin
-// covers, or "".
-func (s Suite) laterVersion(r *plugins.Registry) string {
+// unverifiedVersion is the earliest stable API version with an embedded
+// schema that the plugin covers but is not verified with, or "".
+func (s Suite) unverifiedVersion(r *plugins.Registry) string {
 	var out string
 	for _, v := range azure.GetApiVersions(s.plugin.Type) {
-		if plugins.IsPrerelease(v) || v <= s.plugin.VerifiedThrough || r.Lookup(s.plugin.Type, v) == nil {
+		if plugins.IsPrerelease(v) || s.plugin.Verified(v) || r.Lookup(s.plugin.Type, v) == nil {
 			continue
 		}
 		if out == "" || v < out {
@@ -155,7 +162,7 @@ func (s Suite) gatingCases() []liveCase {
 
 func (s Suite) policySteps(r *plugins.Registry) []step {
 	var ids []string
-	if p := r.Lookup(s.plugin.Type, s.plugin.VerifiedThrough); p != nil {
+	if p := r.Lookup(s.plugin.Type, s.version()); p != nil {
 		for _, info := range p.RuleInfos() {
 			ids = append(ids, info.ID)
 		}
@@ -187,7 +194,7 @@ func (s Suite) policySteps(r *plugins.Registry) []step {
 // gatingErrors are the IDs of the rules that report an error for Gating
 // under gv, offline.
 func (s Suite) gatingErrors(r *plugins.Registry, gv gatingVariant) []string {
-	version := cmp.Or(gv.version, s.plugin.VerifiedThrough)
+	version := cmp.Or(gv.version, s.version())
 	p := r.Lookup(s.plugin.Type, version)
 	if p == nil {
 		return nil
@@ -208,13 +215,13 @@ func (s Suite) replayGating(r *plugins.Registry) []string {
 	add := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
 	for _, gv := range s.gatingVariants(r) {
 		doc := s.doc(Case{}, gv.planned(s))
-		version := cmp.Or(gv.version, s.plugin.VerifiedThrough)
+		version := cmp.Or(gv.version, s.version())
 		def, _ := azure.GetResourceDefinition(s.plugin.Type, version)
 		if errs := schemaFindings(def, doc); len(errs) != 0 {
 			add("with %s: the body fails the embedded schema: %s", gv.label, listFindings(errs))
 		}
 		if gv.outcome == failsPolicy {
-			errs := gv.toggle.policy(s.plugin.Type).Validate(r)
+			_, errs := gv.toggle.policy(s.plugin.Type).Validate(r)
 			if !slices.ContainsFunc(errs, func(err error) bool { return strings.Contains(err.Error(), policyError) }) {
 				add("with %s: the policy validates", gv.label)
 			}

@@ -8,10 +8,10 @@ import (
 // were confirmed live at API version 2026-06-01 with NFS shares on SSD.
 func FileShares() plugins.Plugin {
 	return plugins.Plugin{
-		Type:            "Microsoft.FileShares/fileShares",
-		Versions:        plugins.From("2026-06-01"),
-		Enforce:         true,
-		VerifiedThrough: "2026-06-01",
+		Type:             "Microsoft.FileShares/fileShares",
+		Versions:         plugins.From("2026-06-01"),
+		Enforce:          true,
+		VerifiedVersions: []string{"2026-06-01"},
 		Rules: plugins.Rules{
 			Validate: map[string][]plugins.Check{
 				"properties.provisionedStorageGiB": {
@@ -29,15 +29,22 @@ func FileShares() plugins.Plugin {
 					{From: plugins.IsSet, To: plugins.Removed, Outcome: plugins.Reject, Message: "cannot be removed once set"}, // armprobe omission:properties.protocol@9b4b8ed1#b0a7df09
 				},
 				"properties.provisionedIOPerSec": {
-					{From: plugins.Is(6000), To: plugins.Is(3000), Outcome: plugins.Warn, Message: "is accepted but not applied in place"}, // armprobe mutability:properties.provisionedIOPerSec@6186bfdd#2d134711
+					// armprobe mutability:properties.provisionedIOPerSec@6186bfdd#2d134711
+					plugins.NoDecrease(plugins.Warn, decreaseNotApplied),
 				},
 				"properties.provisionedStorageGiB": {
 					{From: plugins.IsSet, To: plugins.Removed, Outcome: plugins.Reject, Message: "cannot be removed once set"}, // armprobe omission:properties.provisionedStorageGiB@25ac1f34#45776c64
 				},
 				"properties.provisionedThroughputMiBPerSec": {
-					{From: plugins.Is(200), To: plugins.Is(100), Outcome: plugins.Warn, Message: "is accepted but not applied in place"}, // armprobe mutability:properties.provisionedThroughputMiBPerSec@87243c51#955d8a56
+					// armprobe mutability:properties.provisionedThroughputMiBPerSec@87243c51#955d8a56
+					plugins.NoDecrease(plugins.Warn, decreaseNotApplied),
 				},
 			},
 		},
 	}
 }
+
+// decreaseNotApplied is the warning for a provisioned value that gets
+// smaller: within 24 hours of an increase, Azure accepts the update but keeps
+// the higher value.
+const decreaseNotApplied = "may be accepted but not applied in place: within 24 hours of an increase, Azure keeps the higher value"

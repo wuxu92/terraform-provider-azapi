@@ -17,7 +17,7 @@ type mutant struct {
 	// removed is the ID of a rule the mutant drops: the replay keeps the
 	// declaration and disables the rule, so the cases that name it still
 	// compile. Removing one Requirement, ForceNew path, request rule
-	// (PreserveChildren, ResendImmutable, OmitOnUpdate, ClearOnRemove,
+	// (PreserveChildren, OmitOnUpdate, ClearOnRemove,
 	// RequiredOnCreate), Equivalent entry or CustomizeDiff rule is such a
 	// mutant.
 	removed string

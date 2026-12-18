@@ -218,7 +218,7 @@ func TestRoleAssignmentPreparePutClearsRemovedProperties(t *testing.T) {
 			map[string]any{"properties": map[string]any{"principalId": principalID}},
 		},
 	}
-	owned := p.OwnedPaths(map[string]any{"properties": map[string]any{"description": "d", "condition": "c", "conditionVersion": "2.0"}})
+	owned := p.OwnedPaths(map[string]any{"properties": map[string]any{"description": "d", "condition": "c", "conditionVersion": "2.0"}}, nil)
 	for _, c := range cases {
 		put := plugins.Put{Body: c.body, Update: c.remote != nil, Remote: c.remote}
 		if c.name != "update keeps imported values the configuration never set" {

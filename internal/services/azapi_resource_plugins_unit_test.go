@@ -52,7 +52,7 @@ func TestPluginDocument(t *testing.T) {
 		map[string]attr.Value{
 			"properties": types.ObjectValueMust(
 				map[string]attr.Type{"retention": types.StringType, "secret": types.StringType},
-				map[string]attr.Value{"retention": types.StringValue("ignored"), "secret": types.StringValue("s3cr3t")},
+				map[string]attr.Value{"retention": types.StringValue("overrides"), "secret": types.StringValue("s3cr3t")},
 			),
 		},
 	))
@@ -81,10 +81,11 @@ func TestPluginDocument(t *testing.T) {
 		},
 		"properties": map[string]any{
 			"tenantId":       plugins.Unknown,
-			"retention":      7.0,
 			"accessPolicies": []any{"a", nil},
-			// Present in sensitive_body only: never checked, and never secret.
-			"secret": plugins.Hidden,
+			// sensitive_body is merged over body, so its values win: never
+			// checked, and never secret.
+			"retention": plugins.Hidden,
+			"secret":    plugins.Hidden,
 		},
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -120,14 +121,16 @@ func TestPluginMergeHidden(t *testing.T) {
 		"sku":   map[string]any{"name": "x"},
 		"token": "t",
 	})
+	// The request merges sensitive_body over body, so its values win.
 	want := map[string]any{
 		"properties": map[string]any{
-			"public":   "p",
+			"public":   plugins.Hidden,
 			"password": plugins.Hidden,
-			"nested":   map[string]any{"a": 1.0, "key": plugins.Hidden},
+			"nested":   map[string]any{"a": plugins.Hidden, "key": plugins.Hidden},
 			"cleared":  plugins.Hidden,
+			"omitted":  nil,
 		},
-		"sku":   "Standard",
+		"sku":   map[string]any{"name": plugins.Hidden},
 		"token": plugins.Hidden,
 	}
 	if !reflect.DeepEqual(doc, want) {
@@ -140,18 +143,22 @@ func TestAddPluginFindingsSeverity(t *testing.T) {
 		{Path: "properties.a", Message: "is invalid"},
 		{Path: "properties.b", Message: "is ignored", Severity: plugins.Warning},
 	}
-	policy := plugins.Policy{Enabled: true}
 	for _, tc := range []struct {
 		name                     string
 		resourceType, apiVersion string
+		enforcedTypes            []string
 		enforced                 bool
+		reason                   string
 	}{
-		// Enforced and verified with this API version.
-		{"verified", "Microsoft.Storage/storageAccounts", "2025-06-01", true},
+		// Verified with this API version and listed in enforced_types.
+		{"enforced", "Microsoft.Storage/storageAccounts", "2025-06-01", []string{"Microsoft.Storage/storageAccounts"}, true, ""},
+		// Verified, but the provider does not enforce the type.
+		{"not enforced", "Microsoft.Storage/storageAccounts", "2025-06-01", nil, false, "enforced_types"},
 		// Advisory.
-		{"advisory", "Microsoft.Authorization/roleAssignments", "2022-04-01", false},
+		{"advisory", "Microsoft.Authorization/roleAssignments", "2022-04-01", []string{"Microsoft.Authorization/roleAssignments"}, false, "not verified"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			policy := plugins.Policy{Enabled: true, Enforced: tc.enforcedTypes}
 			a := plugins.Activate(catalog.Registry.Lookup(tc.resourceType, tc.apiVersion), tc.apiVersion, policy, plugins.ModeInherit)
 			if a == nil {
 				t.Fatal("no active plugin")
@@ -175,6 +182,9 @@ func TestAddPluginFindingsSeverity(t *testing.T) {
 			}
 			if tc.enforced && (!strings.Contains(errs[0], "properties.a") || !strings.Contains(warnings[0], "properties.b")) {
 				t.Errorf("the error must carry the Error finding and the warning the Warning finding: %q, %q", errs, warnings)
+			}
+			if !tc.enforced && !strings.Contains(warnings[0], tc.reason) {
+				t.Errorf("the warning for the Error finding must say why it is not enforced (%q): %q", tc.reason, warnings[0])
 			}
 		})
 	}

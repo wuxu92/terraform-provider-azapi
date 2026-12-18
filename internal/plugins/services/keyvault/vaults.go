@@ -11,10 +11,10 @@ const accessPoliciesIssue = "https://github.com/Azure/azure-rest-api-specs/issue
 // rules predict were confirmed live with API version 2025-05-01.
 func Vaults() plugins.Plugin {
 	return plugins.Plugin{
-		Type:            "Microsoft.KeyVault/vaults",
-		Versions:        plugins.From("2019-09-01"),
-		Enforce:         true,
-		VerifiedThrough: "2025-05-01",
+		Type:             "Microsoft.KeyVault/vaults",
+		Versions:         plugins.From("2019-09-01"),
+		Enforce:          true,
+		VerifiedVersions: []string{"2025-05-01"},
 		Rules: plugins.Rules{
 			Validate: map[string][]plugins.Check{
 				"name": {

@@ -158,8 +158,10 @@ type boundarySpec struct {
 	// body is JSON; the string "<unknown>" is a value known after apply.
 	body string
 	// mode is resource_plugin; "" leaves it null.
-	mode   string
-	ignore []string
+	mode     string
+	ignore   []string
+	triggers []string
+	tags     map[string]string
 }
 
 func (s boundarySpec) id() string {
@@ -190,6 +192,20 @@ func (s boundarySpec) config(t *testing.T) services.AzapiResourceModel {
 			values[i] = types.StringValue(p)
 		}
 		m.IgnoreBodyChanges = types.ListValueMust(types.StringType, values)
+	}
+	if len(s.triggers) != 0 {
+		values := make([]attr.Value, len(s.triggers))
+		for i, p := range s.triggers {
+			values[i] = types.StringValue(p)
+		}
+		m.ReplaceTriggersRefs = types.ListValueMust(types.StringType, values)
+	}
+	if len(s.tags) != 0 {
+		values := make(map[string]attr.Value, len(s.tags))
+		for k, v := range s.tags {
+			values[k] = types.StringValue(v)
+		}
+		m.Tags = types.MapValueMust(types.StringType, values)
 	}
 	return m
 }
@@ -238,6 +254,16 @@ func (h *boundaryHarness) nullIdentity() *tfsdk.ResourceIdentity {
 // is nil, with private as the resource's private state.
 func (h *boundaryHarness) plan(state *services.AzapiResourceModel, config services.AzapiResourceModel, private map[string][]byte) resource.ModifyPlanResponse {
 	h.t.Helper()
+	resp := h.planResult(state, config, private)
+	if resp.Diagnostics.HasError() {
+		h.t.Fatalf("ModifyPlan: %+v", resp.Diagnostics)
+	}
+	return resp
+}
+
+// planResult is plan, returning the errors in the response.
+func (h *boundaryHarness) planResult(state *services.AzapiResourceModel, config services.AzapiResourceModel, private map[string][]byte) resource.ModifyPlanResponse {
+	h.t.Helper()
 	planned := config
 	planned.ID = types.StringUnknown()
 	planned.Output = types.DynamicUnknown()
@@ -255,9 +281,6 @@ func (h *boundaryHarness) plan(state *services.AzapiResourceModel, config servic
 	resp := resource.ModifyPlanResponse{Plan: req.Plan}
 	h.setPrivate(&resp, nil)
 	h.r.ModifyPlan(h.ctx, req, &resp)
-	if resp.Diagnostics.HasError() {
-		h.t.Fatalf("ModifyPlan: %+v", resp.Diagnostics)
-	}
 	return resp
 }
 
@@ -638,10 +661,10 @@ func TestResourcePluginsBoundary_StaleRemoteSnapshotIgnored(t *testing.T) {
 func useVerifiedRoleAssignments(t *testing.T) {
 	t.Helper()
 	registry, err := plugins.NewRegistry(plugins.Plugin{
-		Type:            boundaryRole,
-		Versions:        plugins.From(boundaryRoleVersion),
-		Enforce:         true,
-		VerifiedThrough: boundaryRoleVersion,
+		Type:             boundaryRole,
+		Versions:         plugins.From(boundaryRoleVersion),
+		Enforce:          true,
+		VerifiedVersions: []string{boundaryRoleVersion},
 		Rules: plugins.Rules{ClearOnRemove: []plugins.RequestRule{
 			{Path: "properties.description", Evidence: "test only"},
 		}},
@@ -713,6 +736,71 @@ func TestResourcePluginsBoundary_ClearOnRemoveKeepsUpdate(t *testing.T) {
 			properties, _ := h.arm.puts[0]["properties"].(map[string]any)
 			if v, has := properties["description"]; !has || v != nil {
 				t.Errorf("update PUT properties = %v, want description null", properties)
+			}
+		})
+	}
+}
+
+// TestResourcePluginsBoundary_VersionBumpEvaluatesConfiguredVersion checks
+// that when the body is a no-op but the request is still sent, here for a
+// tags change, the plugin evaluates the configured API version, the one the
+// PUT uses, and not the prior one kept in state.
+func TestResourcePluginsBoundary_VersionBumpEvaluatesConfiguredVersion(t *testing.T) {
+	const priorVersion = "2023-05-01"
+	// Premium StorageV2 cannot enable hierarchical namespace.
+	const body = `{"kind":"StorageV2","sku":{"name":"Premium_LRS"},"properties":{"isHnsEnabled":true}}`
+	spec := func(apiVersion string, tags map[string]string) boundarySpec {
+		return boundarySpec{
+			resourceType: boundaryStorage, apiVersion: apiVersion,
+			name: "acctestsa", location: "eastus", body: body, tags: tags,
+		}
+	}
+	pol := plugins.Policy{Enabled: true, Enforced: []string{boundaryStorage}}
+	h := newBoundaryHarness(t, pol)
+	state := spec(priorVersion, map[string]string{"env": "a"}).state(t)
+	remote := map[string]any{
+		"id": state.ID.ValueString(), "location": "eastus", "kind": "StorageV2",
+		"sku":        map[string]any{"name": "Premium_LRS"},
+		"properties": map[string]any{"isHnsEnabled": true},
+		"tags":       map[string]any{"env": "a"},
+	}
+	h.arm.seed(t, state.ID.ValueString(), remote)
+
+	resp := h.planResult(&state, spec(boundaryStorageVersion, map[string]string{"env": "b"}).config(t), nil)
+	// The plugin is verified with boundaryStorageVersion only: evaluated at
+	// priorVersion, the finding would be a warning.
+	errs := strings.Join(diagnosticsOn(resp.Diagnostics, "", ""), "\n")
+	if !resp.Diagnostics.HasError() || !strings.Contains(errs, "hierarchical namespace") {
+		t.Errorf("want the enforced finding as an error, got %v", resp.Diagnostics)
+	}
+}
+
+// TestResourcePluginsBoundary_ReplaceTriggersRefsWinOverDrift checks that a
+// change only a plugin's drift equivalence makes a no-op still triggers the
+// replacement replace_triggers_refs asks for.
+func TestResourcePluginsBoundary_ReplaceTriggersRefsWinOverDrift(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		triggers    []string
+		wantReplace bool
+	}{
+		{"triggered", []string{"properties.sku.name"}, true},
+		// Control: without replace_triggers_refs drift suppresses the change.
+		{"not triggered", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newBoundaryHarness(t, allow(boundaryVault, plugins.EffectDrift))
+			prior := vaultSpec("full", "")
+			prior.triggers = tc.triggers
+			state := prior.state(t)
+			h.arm.seed(t, state.ID.ValueString(), vaultRemote())
+			// properties.sku.name is compared ignoring case.
+			next := vaultSpec("full", "")
+			next.body = strings.Replace(next.body, `"name":"standard"`, `"name":"Standard"`, 1)
+			next.triggers = tc.triggers
+			resp := h.plan(&state, next.config(t), nil)
+			if got := replacesBody(resp); got != tc.wantReplace {
+				t.Errorf("RequiresReplace contains body = %v, want %v; diagnostics %v", got, tc.wantReplace, resp.Diagnostics)
 			}
 		})
 	}

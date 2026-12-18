@@ -21,6 +21,8 @@ and, only for resources that opt in and resource types the provider configuratio
 
 Rules are keyed by resource type and API version range. Every rule has an ID, which every finding names.
 
+Errors found by a plugin fail the plan only for the resource types you list in `enforced_types` (see [Enforced and advisory plugins](#enforced-and-advisory-plugins)); everywhere else they are warnings, so upgrading the provider never makes a plan fail because a plugin was added or changed.
+
 ## Enable resource plugins
 
 Resource plugins are off by default. Enable them in the provider block, or set the `ARM_ENABLE_RESOURCE_PLUGINS` environment variable to `true`:
@@ -33,7 +35,18 @@ provider "azapi" {
 }
 ```
 
-This turns on plan-time diagnostics only. A plugin can change what Terraform does to a resource in three ways, called effects:
+This turns on plan-time diagnostics only, all reported as warnings. To make a type's errors fail the plan, list it in `enforced_types`:
+
+```hcl
+provider "azapi" {
+  resource_plugins = {
+    enabled        = true
+    enforced_types = ["Microsoft.Storage/storageAccounts"]
+  }
+}
+```
+
+A plugin can change what Terraform does to a resource in three ways, called effects:
 
 | Effect | What the plugin does |
 |---|---|
@@ -45,7 +58,7 @@ An effect applies to a resource only when all of these hold:
 
 1. The provider allows the effect for the resource type in `resource_plugins.allowed_effects`.
 2. The resource sets `resource_plugin = "full"`.
-3. The plugin is enforced and verified with the resource's API version (see below).
+3. The plugin is verified with the resource's API version (see below). `enforced_types` is not required.
 
 ```hcl
 provider "azapi" {
@@ -70,7 +83,7 @@ resource "azapi_resource" "vault" {
 | `full` | yes | the effects the provider allows for the type, when the plugin is verified with the API version |
 | `off` | no | no |
 
-When a resource sets `full` but an effect does not apply, the plan shows a warning on `resource_plugin` that lists the rules that do not run and why. Changing `resource_plugin` alone never sends a request to Azure or replaces the resource: the setting applies from the next change of `body` or `type`. A module can expose `resource_plugin` as a variable that defaults to `inherit`, so the root module decides both the types and the resources that get effects.
+When a resource sets `full` but an effect does not apply, the plan shows a warning on `resource_plugin` that lists the rules that do not run and why. Changing `resource_plugin` alone never sends a request to Azure or replaces the resource: the setting applies from the next change that sends a request. Plugins check a resource only when the plan sends a request to Azure (on create, or when the plan updates the resource), so a plan without changes stays quiet; they check the `type` and `body` the request sends, so an API version change is checked against the new version. Request rules that clear a removed property, such as those of `Microsoft.Authorization/roleAssignments`, only clear what an earlier apply with `resource_plugin = "full"` sent: after switching a resource to `full`, removing a property clears it once an apply has sent it. A module can expose `resource_plugin` as a variable that defaults to `inherit`, so the root module decides both the types and the resources that get effects.
 
 To turn off single rules, list their IDs per resource type in `resource_plugins.disabled_rules`:
 
@@ -85,11 +98,11 @@ provider "azapi" {
 }
 ```
 
-The provider rejects a type or rule ID that no plugin has.
+Rule IDs are a stable contract: a provider release keeps the IDs of existing rules. The provider rejects a rule ID that the plugin for a type does not have, so a typo never leaves a rule running, and a type listed twice in different letter case. A type no plugin covers is only a warning, so a configuration stays valid across provider versions that add or remove plugins. An unknown value in `resource_plugins` (for example one computed from a resource) turns plugins off with a warning.
 
 ### Enforced and advisory plugins
 
-A plugin is enforced when its rules were confirmed against the live API, up to the API version listed for it below. For those API versions, its errors fail the plan, and its effects can apply. For later API versions, and for every API version of an advisory plugin, errors are reported as warnings and effects never apply, because the behavior they rely on is not confirmed for those versions. Some findings are warnings in either case. Preview API versions are covered only where the reference below says so.
+A plugin is verified with an API version when its rules were confirmed against the live API with that exact version; the versions are listed for each type below. For those API versions, its effects can apply, and its errors fail the plan when the type is in `enforced_types`; otherwise they are warnings saying that the type is not enforced. For every other API version, and for every API version of an advisory plugin, errors are reported as warnings and effects never apply, because the behavior they rely on is not confirmed for those versions. Some findings are warnings in either case. Preview API versions are covered only where the reference below says so.
 
 A replacement is reported as a warning naming the property that caused it, because Terraform shows `body`, a single attribute, as the attribute that forces replacement. To keep a resource from being deleted, set `lifecycle { prevent_destroy = true }`. Request changes are reported as a warning in the plan, listing the properties the request will send beyond `body`.
 
@@ -97,11 +110,11 @@ A replacement is reported as a warning naming the property that caused it, becau
 
 Plan-time checks and replacement decisions also see values from the last read of the resource for the properties a plugin needs, such as a Key Vault retention period set outside Terraform. So adding a property to the configuration with the value the resource already has, or the value Azure uses when it is omitted, does not plan a replacement. When those values are not available, for example after a provider upgrade changed the rules, a check that needs them is skipped until the next refresh: missing data never plans a replacement. With `terraform plan -refresh=false`, the values can be stale. A value that differs from the current one only in letter case, or that is equivalent to it as described under Drift, does not count as a change. A property removed from the configuration, or set to `null`, leaves the value Azure has alone and plans no replacement. An explicit `null` stays in the configuration, though: unless `ignore_null_property = true`, the next refresh writes the value Azure kept into the state, and every later plan shows an update.
 
-Properties listed in `ignore_body_changes` never decide a plan-time outcome. Properties set in `sensitive_body` count as set, but their values are not checked.
+Properties listed in `ignore_body_changes` never decide a replacement; on update, checks see the value Azure has, which is what the update sends. Properties set in `sensitive_body` count as set, but their values are not checked, also where `body` sets them too. A change of a property listed in `replace_triggers_refs` replaces the resource even when a drift rule treats the new value as the same as the old one.
 
 ### Other settings
 
-Setting `schema_validation_enabled = false` on a resource also turns off its plugin validation: the rules listed under Validation below. Other rules still apply. Terraform checks the embedded schema before it configures the provider, so a configuration with schema errors reports those first, and plugin findings appear once they are fixed. `terraform validate` never runs plugins.
+Setting `schema_validation_enabled = false` on a resource also turns off its plugin validation: the rules listed under Validation below. Other rules still apply. Plugins run when the plan is computed, after the embedded schema checks, so a configuration with schema errors reports those first, and plugin findings appear once they are fixed. `terraform validate` never runs plugins.
 
 ## Covered resource types
 
@@ -135,7 +148,7 @@ Drift:
 
 - `properties.principalId` is compared case-insensitively.
 
-### Microsoft.FileShares/fileShares (API versions 2026-06-01 and later, enforced through 2026-06-01)
+### Microsoft.FileShares/fileShares (API versions 2026-06-01 and later, verified with 2026-06-01)
 
 Validation:
 
@@ -145,9 +158,9 @@ Validation:
 Plan-time checks:
 
 - `properties`, `properties.protocol` and `properties.provisionedStorageGiB` cannot be removed once set.
-- Warning: decreasing `properties.provisionedIOPerSec` from 6000 to 3000 or `properties.provisionedThroughputMiBPerSec` from 200 to 100 is accepted but not applied in place.
+- Warning: decreasing `properties.provisionedIOPerSec` from 6000 to 3000 or `properties.provisionedThroughputMiBPerSec` from 200 to 100 may be accepted but not applied in place: within 24 hours of an increase, Azure keeps the higher value.
 
-### Microsoft.KeyVault/vaults (API versions 2019-09-01 and later, enforced through 2025-05-01)
+### Microsoft.KeyVault/vaults (API versions 2019-09-01 and later, verified with 2025-05-01)
 
 Validation:
 
@@ -203,11 +216,11 @@ resource "azapi_resource" "vault" {
 
 Build `resource_id` from the same values the vault uses, not from `azapi_resource.vault` attributes, which would create a dependency cycle. The purge runs only when the action resource is destroyed, not when the vault alone is replaced. Azure rejects the purge of a vault with purge protection enabled, so don't use this for those vaults.
 
-### Microsoft.KeyVault/vaults/accessPolicies (API versions 2016-10-01 and later, enforced through 2026-05-15)
+### Microsoft.KeyVault/vaults/accessPolicies (API versions 2016-10-01 and later, verified with 2026-05-15)
 
 Plan-time checks:
 
-- The plan fails for every `azapi_resource` of this type. The API has only a PUT for access policies, no GET or DELETE, so `azapi_resource` would retry reading them after the PUT until the create timeout. Set the access policies in `properties.accessPolicies` of the `Microsoft.KeyVault/vaults` resource instead. The list replaces the vault's access policies, so include every policy the vault should have:
+- Every `azapi_resource` of this type gets an error, which fails the plan when the type is in `enforced_types` and the API version is verified, and is a warning otherwise. The API has only a PUT for access policies, no GET or DELETE, so `azapi_resource` would retry reading them after the PUT until the create timeout. Set the access policies in `properties.accessPolicies` of the `Microsoft.KeyVault/vaults` resource instead. The list replaces the vault's access policies, so include every policy the vault should have:
 
 ```hcl
 resource "azapi_resource" "vault" {
@@ -253,7 +266,7 @@ Drift:
 
 - `serviceProviderName` and `peeringLocation` are compared case-insensitively.
 
-### Microsoft.Storage/storageAccounts (API versions 2023-05-01 and later, enforced through 2025-06-01)
+### Microsoft.Storage/storageAccounts (API versions 2023-05-01 and later, verified with 2025-06-01)
 
 Validation:
 
@@ -266,16 +279,16 @@ Validation:
 Plan-time checks:
 
 - `properties.accessTier` requires `kind` `BlobStorage`, `FileStorage` or `StorageV2`.
-- `properties.isHnsEnabled = true` requires `kind` `BlobStorage`, `BlockBlobStorage` or `StorageV2`.
-- `properties.isNfsV3Enabled = true` requires `isHnsEnabled = true`, and a `Standard` `StorageV2` or `Premium` `BlockBlobStorage` account.
+- `properties.isHnsEnabled = true` requires a `Standard` `BlobStorage` or `StorageV2` account, or a `BlockBlobStorage` account.
+- `properties.isNfsV3Enabled = true` requires `isHnsEnabled = true`.
 - `properties.enableExtendedGroups = true` requires `isNfsV3Enabled = true`. Warning: it is also expected with `supportsHttpsTrafficOnly = false`, as NFSv3 needs secure transfer disabled, but Azure accepts it without.
 - `properties.largeFileSharesState = Enabled` requires `kind` `FileStorage` or `StorageV2`.
 - `properties.encryption.requireInfrastructureEncryption = true` requires a `StorageV2` account, or a `Premium` `BlockBlobStorage` or `FileStorage` account.
 - `properties.encryption.services.queue.keyType` and `.table.keyType` cannot be `Account` when `kind` is `Storage`.
 - `properties.encryption.keySource = Microsoft.Keyvault` requires a `StorageV2` account or a `Premium` account.
-- `properties.encryption.identity.userAssignedIdentity` requires an `identity.type` that includes `UserAssigned`.
+- `properties.encryption.identity.userAssignedIdentity`, with `properties.encryption.keySource = Microsoft.Keyvault`, requires an `identity.type` that includes `UserAssigned`.
 - `properties.azureFilesIdentityBasedAuthentication.directoryServiceOptions = AD` requires `activeDirectoryProperties` `domainName`, `domainGuid`, `azureStorageSid`, `domainSid`, `forestName` and `netBiosDomainName`.
-- `properties.immutableStorageWithVersioning.immutabilityPolicy.state` must start as `Disabled` or `Unlocked`, and only `Unlocked` can change to `Locked`.
+- `properties.immutableStorageWithVersioning.immutabilityPolicy.state` must start as `Disabled` or `Unlocked`, and only `Unlocked` can change to `Locked`. A `Locked` policy is permanent: any change of its state is rejected.
 - Changing `kind` to the retired `Storage` or `BlobStorage` kinds is rejected.
 - Warning: `properties.minimumTlsVersion` `TLS1_0` and `TLS1_1` are retired. Azure still accepts them, and new accounts default to `TLS1_0`.
 - Warning: removing `properties.sasPolicy` from the configuration does not remove the SAS policy from the account.
@@ -285,7 +298,6 @@ Replacement:
 - Changes to `extendedLocation.name`, `properties.isHnsEnabled`, `properties.isNfsV3Enabled`, `properties.dnsEndpointType`, `properties.encryption.requireInfrastructureEncryption`, and the queue and table `keyType`. Adding one of these properties to the configuration replaces the account only when the value differs from the account's. When Azure does not report the property, the account's value is taken to be `Standard` for `dnsEndpointType`, `Service` for the `keyType`s, and `false` for `isHnsEnabled`, `isNfsV3Enabled` and `requireInfrastructureEncryption`.
 - A `kind` change other than `Storage` or `BlobStorage` to `StorageV2`.
 - A `sku.name` tier change (`Standard` / `Premium`), or a replication change across the zonal boundary (for example `LRS` to `ZRS`, which Azure migrates only through the `startAccountMigration` action).
-- Any change of a `Locked` immutability policy state.
 
 Request adjustments:
 
@@ -325,7 +337,7 @@ API versions 2020-04-01-preview and later, previews included. Advisory: errors a
 
 ### Microsoft.FileShares/fileShares
 
-API versions 2026-06-01 and later, stable only. Enforced through API version 2026-06-01: errors fail the plan, and replacement, request and drift rules can run with `resource_plugin = "full"`. Advisory for later API versions.
+API versions 2026-06-01 and later, stable only. Verified with API version 2026-06-01: there, errors fail the plan when the type is in `enforced_types`, and replacement, request and drift rules can run with `resource_plugin = "full"`. Advisory for the other API versions.
 
 | Rule ID | Effect | Path | Rule |
 |---|---|---|---|
@@ -333,13 +345,13 @@ API versions 2026-06-01 and later, stable only. Enforced through API version 202
 | `validate:properties.publicAccessProperties.allowedSubnets[]` | diagnostics | `properties.publicAccessProperties.allowedSubnets[]` | is validated |
 | `transition:properties` | diagnostics | `properties` | cannot be removed once set |
 | `transition:properties.protocol` | diagnostics | `properties.protocol` | cannot be removed once set |
-| `transition:properties.provisionedIOPerSec` | diagnostics | `properties.provisionedIOPerSec` | is accepted but not applied in place |
+| `transition:properties.provisionedIOPerSec` | diagnostics | `properties.provisionedIOPerSec` | may be accepted but not applied in place: within 24 hours of an increase, Azure keeps the higher value |
 | `transition:properties.provisionedStorageGiB` | diagnostics | `properties.provisionedStorageGiB` | cannot be removed once set |
-| `transition:properties.provisionedThroughputMiBPerSec` | diagnostics | `properties.provisionedThroughputMiBPerSec` | is accepted but not applied in place |
+| `transition:properties.provisionedThroughputMiBPerSec` | diagnostics | `properties.provisionedThroughputMiBPerSec` | may be accepted but not applied in place: within 24 hours of an increase, Azure keeps the higher value |
 
 ### Microsoft.KeyVault/vaults
 
-API versions 2019-09-01 and later, stable only. Enforced through API version 2025-05-01: errors fail the plan, and replacement, request and drift rules can run with `resource_plugin = "full"`. Advisory for later API versions.
+API versions 2019-09-01 and later, stable only. Verified with API version 2025-05-01: there, errors fail the plan when the type is in `enforced_types`, and replacement, request and drift rules can run with `resource_plugin = "full"`. Advisory for the other API versions.
 
 | Rule ID | Effect | Path | Rule |
 |---|---|---|---|
@@ -376,7 +388,7 @@ API versions 2019-09-01 and later, stable only. Enforced through API version 202
 
 ### Microsoft.KeyVault/vaults/accessPolicies
 
-API versions 2016-10-01 and later, previews included. Enforced through API version 2026-05-15: errors fail the plan, and replacement, request and drift rules can run with `resource_plugin = "full"`. Advisory for later API versions.
+API versions 2016-10-01 and later, previews included. Verified with API version 2026-05-15: there, errors fail the plan when the type is in `enforced_types`, and replacement, request and drift rules can run with `resource_plugin = "full"`. Advisory for the other API versions.
 
 | Rule ID | Effect | Path | Rule |
 |---|---|---|---|
@@ -400,8 +412,8 @@ API versions 2018-08-01 and later, stable only. Advisory: errors are reported as
 | `requirement:properties.serviceProviderProperties.bandwidthInMbps` | diagnostics | `properties.serviceProviderProperties.bandwidthInMbps` | all | error: must be set when `properties.serviceProviderProperties` is set |
 | `requirement:properties.bandwidthInGbps` | diagnostics | `properties.bandwidthInGbps` | all | error: must be set when `properties.expressRoutePort` is set |
 | `requirement:sku.family` | diagnostics | `sku.family` | all | error: cannot be `MeteredData` when `sku.tier` is `{sku.tier}` |
-| `transition:properties.serviceProviderProperties.bandwidthInMbps` | replace | `properties.serviceProviderProperties.bandwidthInMbps` | all | cannot decrease from {from} to {to} in place, so the resource must be replaced |
-| `transition:sku.family` | replace | `sku.family` | all | cannot change from {from} to {to} in place, so the resource must be replaced |
+| `transition:properties.serviceProviderProperties.bandwidthInMbps:replace` | replace | `properties.serviceProviderProperties.bandwidthInMbps` | all | cannot decrease from {from} to {to} in place, so the resource must be replaced |
+| `transition:sku.family:replace` | replace | `sku.family` | all | cannot change from {from} to {to} in place, so the resource must be replaced |
 | `preserve_children:properties.peerings` | request | `properties.peerings` | all | an update that omits it resends the value Azure has |
 | `preserve_children:properties.authorizations` | request | `properties.authorizations` | all | an update that omits it resends the value Azure has |
 | `equivalent:properties.serviceProviderProperties.peeringLocation` | drift | `properties.serviceProviderProperties.peeringLocation` | all | a remote value written differently counts as the configured value |
@@ -411,7 +423,7 @@ API versions 2018-08-01 and later, stable only. Advisory: errors are reported as
 
 ### Microsoft.Storage/storageAccounts
 
-API versions 2023-05-01 and later, stable only. Enforced through API version 2025-06-01: errors fail the plan, and replacement, request and drift rules can run with `resource_plugin = "full"`. Advisory for later API versions.
+API versions 2023-05-01 and later, stable only. Verified with API version 2025-06-01: there, errors fail the plan when the type is in `enforced_types`, and replacement, request and drift rules can run with `resource_plugin = "full"`. Advisory for the other API versions.
 
 | Rule ID | Effect | Path | Rule |
 |---|---|---|---|
@@ -444,9 +456,8 @@ API versions 2023-05-01 and later, stable only. Enforced through API version 202
 | `force_new:properties.encryption.services.queue.keyType` | replace | `properties.encryption.services.queue.keyType` | cannot be changed in place, so a change replaces the resource |
 | `force_new:properties.encryption.services.table.keyType` | replace | `properties.encryption.services.table.keyType` | cannot be changed in place, so a change replaces the resource |
 | `requirement:properties.accessTier` | diagnostics | `properties.accessTier` | error: cannot be set when `kind` is "{kind}": it is only available for kinds [BlobStorage, FileStorage, StorageV2] |
-| `requirement:properties.isHnsEnabled` | diagnostics | `properties.isHnsEnabled` | error: cannot be true when `kind` is "{kind}": hierarchical namespace is only available for kinds [BlobStorage, BlockBlobStorage, StorageV2] |
+| `requirement:properties.isHnsEnabled` | diagnostics | `properties.isHnsEnabled` | error: cannot be true for a {sku.name} {kind} account: hierarchical namespace needs a Standard BlobStorage or StorageV2 account, or a BlockBlobStorage account |
 | `requirement:properties.isNfsV3Enabled:hns` | diagnostics | `properties.isNfsV3Enabled` | error: cannot be true unless `properties.isHnsEnabled` is true |
-| `requirement:properties.isNfsV3Enabled:account` | diagnostics | `properties.isNfsV3Enabled` | error: cannot be true for a {sku.name} {kind} account: NFSv3 needs a Standard StorageV2 or a Premium BlockBlobStorage account |
 | `requirement:properties.enableExtendedGroups:nfs` | diagnostics | `properties.enableExtendedGroups` | error: cannot be true unless `properties.isNfsV3Enabled` is true |
 | `requirement:properties.enableExtendedGroups:https` | diagnostics | `properties.enableExtendedGroups` | warning: should not be true unless `properties.supportsHttpsTrafficOnly` is false (it defaults to true): Azure accepts the combination, but NFSv3 needs secure transfer disabled |
 | `requirement:properties.largeFileSharesState` | diagnostics | `properties.largeFileSharesState` | error: cannot be Enabled when `kind` is "{kind}": large file shares are only available for kinds [FileStorage, StorageV2] |
@@ -461,8 +472,9 @@ API versions 2023-05-01 and later, stable only. Enforced through API version 202
 | `requirement:properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainSid` | diagnostics | `properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.domainSid` | error: must be set when `properties.azureFilesIdentityBasedAuthentication.directoryServiceOptions` is AD |
 | `requirement:properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.forestName` | diagnostics | `properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.forestName` | error: must be set when `properties.azureFilesIdentityBasedAuthentication.directoryServiceOptions` is AD |
 | `requirement:properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.netBiosDomainName` | diagnostics | `properties.azureFilesIdentityBasedAuthentication.activeDirectoryProperties.netBiosDomainName` | error: must be set when `properties.azureFilesIdentityBasedAuthentication.directoryServiceOptions` is AD |
-| `transition:kind` | replace | `kind` | may change, which requires replacing the resource unless it is an upgrade from Storage or BlobStorage to StorageV2; cannot change from {from} to {to}: Azure has retired the {to} kind and no longer provisions it; cannot change from {from} to {to} in place, so the resource must be replaced |
-| `transition:properties.immutableStorageWithVersioning.immutabilityPolicy.state` | replace | `properties.immutableStorageWithVersioning.immutabilityPolicy.state` | must be Disabled or Unlocked when the policy is first set, got "{to}"; set Unlocked first, then Locked; cannot change from Locked to {to} in place, so the resource must be replaced; cannot change from {from} to Locked: only an Unlocked policy can be locked |
+| `transition:kind` | diagnostics | `kind` | cannot change from {from} to {to}: Azure has retired the {to} kind and no longer provisions it |
+| `transition:kind:replace` | replace | `kind` | may change, which requires replacing the resource unless it is an upgrade from Storage or BlobStorage to StorageV2; cannot change from {from} to {to} in place, so the resource must be replaced |
+| `transition:properties.immutableStorageWithVersioning.immutabilityPolicy.state` | diagnostics | `properties.immutableStorageWithVersioning.immutabilityPolicy.state` | must be Disabled or Unlocked when the policy is first set, got "{to}"; set Unlocked first, then Locked; cannot change from Locked to {to}: a locked policy is permanent; cannot change from {from} to Locked: only an Unlocked policy can be locked |
 | `transition:properties.sasPolicy` | diagnostics | `properties.sasPolicy` | is removed from the configuration, but Azure keeps the existing SAS policy: it cannot be removed once set |
 | `retired:properties.minimumTlsVersion` | diagnostics | `properties.minimumTlsVersion` | warning: TLS1_0, TLS1_1 retired: Azure Storage no longer supports TLS 1.0 and 1.1; use TLS1_2 |
 | `sku_change` | replace | `sku.name` | a tier change, or a replication change across the zonal boundary, replaces the account |

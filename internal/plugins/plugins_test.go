@@ -98,24 +98,24 @@ func TestNewRegistryRejects(t *testing.T) {
 		"retirement with bad date": withRules(plugins.Rules{Retired: []plugins.Retirement{
 			{Path: "properties.tls", Values: []string{"TLS1_0"}, Since: "2025-13-01", Message: "m"},
 		}}),
-		"default without value":               withRules(plugins.Rules{Defaults: map[string]any{"properties.a": nil}}),
-		"array in PreserveChildren":           withRules(plugins.Rules{PreserveChildren: []plugins.RequestRule{{Path: "properties.items[].a", Evidence: "e"}}}),
-		"request rule without evidence":       withRules(plugins.Rules{OmitOnUpdate: []plugins.RequestRule{{Path: "properties.a"}}}),
-		"SendChanges outside OmitOnUpdate":    withRules(plugins.Rules{PreserveChildren: []plugins.RequestRule{{Path: "properties.a", Evidence: "e", SendChanges: true}}}),
-		"AsWarning inside All":                withRules(plugins.Rules{Validate: map[string][]plugins.Check{"name": {plugins.All(plugins.AsWarning(plugins.UUID))}}}),
-		"resend immutable outside ForceNew":   withRules(plugins.Rules{ResendImmutable: []plugins.RequestRule{{Path: "properties.a", Evidence: "e"}}}),
+		"default without value":            withRules(plugins.Rules{Defaults: map[string]any{"properties.a": nil}}),
+		"array in PreserveChildren":        withRules(plugins.Rules{PreserveChildren: []plugins.RequestRule{{Path: "properties.items[].a", Evidence: "e"}}}),
+		"request rule without evidence":    withRules(plugins.Rules{OmitOnUpdate: []plugins.RequestRule{{Path: "properties.a"}}}),
+		"SendChanges outside OmitOnUpdate": withRules(plugins.Rules{PreserveChildren: []plugins.RequestRule{{Path: "properties.a", Evidence: "e", SendChanges: true}}}),
+		"AsWarning inside All":             withRules(plugins.Rules{Validate: map[string][]plugins.Check{"name": {plugins.All(plugins.AsWarning(plugins.UUID))}}}),
+		"OmitOnUpdate overlapping ClearOnRemove": withRules(plugins.Rules{
+			OmitOnUpdate:  []plugins.RequestRule{{Path: "properties.a", Evidence: "e"}},
+			ClearOnRemove: []plugins.RequestRule{{Path: "properties.a.b", Evidence: "e"}},
+		}),
 		"required on create without upstream": withRules(plugins.Rules{RequiredOnCreate: []plugins.RequiredValue{{Path: "properties.a", Value: 1, Evidence: "e"}}}),
 		"duplicate custom rule IDs": withRules(plugins.Rules{CustomizeDiff: []plugins.CustomRule{
 			{ID: "c", Check: func(plugins.Diff) plugins.DiffResult { return plugins.DiffResult{} }},
 			{ID: "c", Check: func(plugins.Diff) plugins.DiffResult { return plugins.DiffResult{} }},
 		}}),
-		"enforced without VerifiedThrough": {{Type: "Microsoft.Test/things", Versions: plugins.From("2020-01-01"), Enforce: true}},
-		"VerifiedThrough without Enforce":  {{Type: "Microsoft.Test/things", Versions: plugins.From("2020-01-01"), VerifiedThrough: "2024-01-01"}},
-		"VerifiedThrough outside the range": {{Type: "Microsoft.Test/things", Versions: plugins.VersionRange{From: "2020-01-01", Until: "2022-01-01"},
-			Enforce: true, VerifiedThrough: "2023-01-01"}},
-		"KnownValues inside Any": withRules(plugins.Rules{Validate: map[string][]plugins.Check{
-			"properties.a": {plugins.Any(plugins.UUID, plugins.KnownValues())},
-		}}),
+		"enforced without VerifiedVersions": {{Type: "Microsoft.Test/things", Versions: plugins.From("2020-01-01"), Enforce: true}},
+		"VerifiedVersions without Enforce":  {{Type: "Microsoft.Test/things", Versions: plugins.From("2020-01-01"), VerifiedVersions: []string{"2024-01-01"}}},
+		"VerifiedVersions outside the range": {{Type: "Microsoft.Test/things", Versions: plugins.VersionRange{From: "2020-01-01", Until: "2022-01-01"},
+			Enforce: true, VerifiedVersions: []string{"2023-01-01"}}},
 		"versioned rules before the plugin range": versioned(plugins.Rules{}, plugins.VersionedRules{
 			Versions: plugins.From("2019-01-01"), Rules: plugins.Rules{ForceNew: []string{"properties.a"}},
 		}),
@@ -280,7 +280,6 @@ func TestVersionedRulesKeepEveryRule(t *testing.T) {
 		CustomizeDiff:    []plugins.CustomRule{{ID: "c", Check: func(plugins.Diff) plugins.DiffResult { return plugins.DiffResult{} }}},
 		RemotePaths:      []string{"properties.h"},
 		PreserveChildren: []plugins.RequestRule{{Path: "properties.j", Evidence: "e"}},
-		ResendImmutable:  []plugins.RequestRule{{Path: "properties.k", Evidence: "e"}},
 		OmitOnUpdate:     []plugins.RequestRule{{Path: "properties.n", Evidence: "e"}},
 		ClearOnRemove:    []plugins.RequestRule{{Path: "properties.o", Evidence: "e"}},
 		RequiredOnCreate: []plugins.RequiredValue{{Path: "properties.i", Value: "x", Evidence: "e", Upstream: "u"}},
@@ -296,19 +295,19 @@ func TestVersionedRulesKeepEveryRule(t *testing.T) {
 	}
 	for name, rules := range map[string][2]plugins.Rules{"plugin rules": {full, other}, "versioned rules": {other, full}} {
 		p := mustRegistry(t, plugins.Plugin{
-			Type:            "Microsoft.Test/things",
-			Versions:        plugins.From("2020-01-01"),
-			Previews:        true,
-			Enforce:         true,
-			VerifiedThrough: "2025-01-01",
-			Rules:           rules[0],
-			Versioned:       []plugins.VersionedRules{{Versions: plugins.From("2024-01-01"), Rules: rules[1]}},
+			Type:             "Microsoft.Test/things",
+			Versions:         plugins.From("2020-01-01"),
+			Previews:         true,
+			Enforce:          true,
+			VerifiedVersions: []string{"2023-01-01", "2025-01-01"},
+			Rules:            rules[0],
+			Versioned:        []plugins.VersionedRules{{Versions: plugins.From("2024-01-01"), Rules: rules[1]}},
 		}).Lookup("Microsoft.Test/things", "2024-01-01-preview")
 		if p == nil {
 			t.Fatalf("%s: no plugin covers 2024-01-01-preview", name)
 		}
-		if !p.Previews || !p.Enforce || p.VerifiedThrough != "2025-01-01" {
-			t.Errorf("%s: piece has Previews=%v Enforce=%v VerifiedThrough=%q, want the plugin's", name, p.Previews, p.Enforce, p.VerifiedThrough)
+		if !p.Previews || !p.Enforce || !reflect.DeepEqual(p.VerifiedVersions, []string{"2025-01-01"}) {
+			t.Errorf("%s: piece has Previews=%v Enforce=%v VerifiedVersions=%q, want the plugin's in its range", name, p.Previews, p.Enforce, p.VerifiedVersions)
 		}
 		got := reflect.ValueOf(p.Rules)
 		for i := range fields.NumField() {
@@ -644,7 +643,6 @@ func TestPlanDiffTransitions(t *testing.T) {
 		},
 		"properties.enabled": {plugins.OneWay(true, false, plugins.Replace, "cannot change from {from} to {to} in place")},
 		"properties.size":    {plugins.NoDecrease(plugins.Reject, "cannot shrink from {from} to {to}")},
-		"properties.tier":    {plugins.NoDowngrade([]string{"Basic", "Standard", "Premium"}, plugins.Replace, "downgrade from {from} to {to}")},
 		"properties.policy":  {{To: plugins.Removed, Outcome: plugins.Warn, Message: "removal keeps {from}"}},
 		"properties.days":    plugins.Immutable("cannot change from {from} to {to}"),
 	}})
@@ -665,8 +663,6 @@ func TestPlanDiffTransitions(t *testing.T) {
 		{"bool other way", doc("enabled", false), doc("enabled", true), nil, "", "", ""},
 		{"number decreased", doc("size", 128.0), doc("size", 64.0), nil, "cannot shrink from 128 to 64", "", ""},
 		{"number increased", doc("size", 64.0), doc("size", 128.0), nil, "", "", ""},
-		{"downgrade", doc("tier", "Premium"), doc("tier", "basic"), nil, "", "downgrade from Premium to basic", ""},
-		{"upgrade", doc("tier", "Basic"), doc("tier", "Premium"), nil, "", "", ""},
 		{"removed object", doc("policy", map[string]any{"days": 1.0}), props(map[string]any{}), nil, "", "", "removal keeps an object"},
 		{"immutable", doc("days", 7.0), doc("days", 30.0), nil, "cannot change from 7 to 30", "", ""},
 		{"immutable set outside config", props(map[string]any{}), doc("days", 30.0), doc("days", 90.0), "cannot change from 90 to 30", "", ""},
@@ -725,7 +721,6 @@ func TestPreparePut(t *testing.T) {
 	p := testPlugin(t, plugins.Rules{
 		ForceNew:         []string{"properties.encryption.infra"},
 		PreserveChildren: []plugins.RequestRule{{Path: "properties.policies", Evidence: "e"}},
-		ResendImmutable:  []plugins.RequestRule{{Path: "properties.encryption.infra", Evidence: "e"}},
 		OmitOnUpdate:     []plugins.RequestRule{{Path: "properties.mode", Evidence: "e"}},
 		ClearOnRemove:    []plugins.RequestRule{{Path: "properties.description", Evidence: "e"}},
 		RequiredOnCreate: []plugins.RequiredValue{
@@ -759,8 +754,8 @@ func TestPreparePut(t *testing.T) {
 			props(map[string]any{}), []string{"omit_on_update:properties.mode"}},
 		{"configured value wins", props(map[string]any{"policies": []any{"p2"}}), true, remote, nil,
 			props(map[string]any{"policies": []any{"p2"}}), nil},
-		{"immutable resent inside a sent parent", props(map[string]any{"policies": []any{}, "encryption": map[string]any{"key": "k"}}), true, remote, nil,
-			props(map[string]any{"policies": []any{}, "encryption": map[string]any{"key": "k", "infra": true}}), []string{"resend_immutable:properties.encryption.infra"}},
+		{"immutable not resent", props(map[string]any{"policies": []any{}, "encryption": map[string]any{"key": "k"}}), true, remote, nil,
+			props(map[string]any{"policies": []any{}, "encryption": map[string]any{"key": "k"}}), nil},
 		{"owned value removed is cleared", props(map[string]any{"policies": []any{}}), true, remote, []string{"properties.description"},
 			props(map[string]any{"policies": []any{}, "description": nil}), []string{"clear_on_remove:properties.description"}},
 		{"imported value is kept", props(map[string]any{"policies": []any{}}), true, remote, nil,
@@ -800,7 +795,6 @@ func TestPutNeedsRemote(t *testing.T) {
 	p := testPlugin(t, plugins.Rules{
 		ForceNew:         []string{"properties.encryption.infra"},
 		PreserveChildren: []plugins.RequestRule{{Path: "properties.policies", Evidence: "e"}},
-		ResendImmutable:  []plugins.RequestRule{{Path: "properties.encryption.infra", Evidence: "e"}},
 		OmitOnUpdate:     []plugins.RequestRule{{Path: "properties.mode", Evidence: "e"}},
 		ClearOnRemove:    []plugins.RequestRule{{Path: "properties.description", Evidence: "e"}},
 	})
@@ -813,7 +807,7 @@ func TestPutNeedsRemote(t *testing.T) {
 	}{
 		{"omitted child", props(map[string]any{}), nil, true},
 		{"everything sent", props(map[string]any{"policies": policies}), nil, false},
-		{"parent of an immutable sent", props(map[string]any{"policies": policies, "encryption": map[string]any{}}), nil, true},
+		{"parent of an immutable sent", props(map[string]any{"policies": policies, "encryption": map[string]any{}}), nil, false},
 		{"owned value removed", props(map[string]any{"policies": policies}), []string{"properties.description"}, true},
 		{"owned value sent", props(map[string]any{"policies": policies, "description": "d"}), []string{"properties.description"}, false},
 	}
@@ -844,7 +838,6 @@ func TestRuleInfoKinds(t *testing.T) {
 		Retired:          []plugins.Retirement{{Path: "properties.o", Values: []string{"x"}, Message: "m"}},
 		CustomizeDiff:    []plugins.CustomRule{{ID: "custom", Path: "properties.c", Summary: "s", Check: func(plugins.Diff) plugins.DiffResult { return plugins.DiffResult{} }}},
 		PreserveChildren: []plugins.RequestRule{{Path: "properties.p", Evidence: "e"}},
-		ResendImmutable:  []plugins.RequestRule{{Path: "properties.f", Evidence: "e"}},
 		OmitOnUpdate:     []plugins.RequestRule{{Path: "properties.n", Evidence: "e"}},
 		ClearOnRemove:    []plugins.RequestRule{{Path: "properties.l", Evidence: "e"}},
 		RequiredOnCreate: []plugins.RequiredValue{{Path: "properties.i", Value: "x", Evidence: "e", Upstream: "u"}},
@@ -866,8 +859,8 @@ func TestRuleInfoKinds(t *testing.T) {
 			}
 		}
 	}
-	if len(kinds) != 15 {
-		t.Errorf("the rules have %d kinds, want 15: %v", len(kinds), kinds)
+	if len(kinds) != 14 {
+		t.Errorf("the rules have %d kinds, want 14: %v", len(kinds), kinds)
 	}
 }
 
@@ -968,7 +961,7 @@ func TestClearOnRemoveOwned(t *testing.T) {
 		{Path: "properties.description", Evidence: "e"},
 		{Path: "properties.condition", Evidence: "e"},
 	}})
-	owned := p.OwnedPaths(props(map[string]any{"description": "d"}))
+	owned := p.OwnedPaths(props(map[string]any{"description": "d"}), nil)
 	if want := []string{"properties.description"}; !reflect.DeepEqual(owned, want) {
 		t.Fatalf("OwnedPaths = %v, want %v", owned, want)
 	}
@@ -1024,9 +1017,6 @@ func TestEquivalences(t *testing.T) {
 		{"host as /32", plugins.IPv4HostAsCIDR32, "203.0.113.4", "203.0.113.4/32", true},
 		{"other prefix", plugins.IPv4HostAsCIDR32, "203.0.113.4", "203.0.113.4/31", false},
 		{"location", plugins.Location, "West US 2", "westus2", true},
-		{"json text", plugins.JSONText, `{"a": 1, "b": [2]}`, `{"b":[2],"a":1}`, true},
-		{"json text differs", plugins.JSONText, `{"a": 1}`, `{"a": 2}`, false},
-		{"rfc3339", plugins.RFC3339Equal, "2024-01-02T03:04:05Z", "2024-01-02T04:04:05+01:00", true},
 		{"set reordered and re-cased", plugins.SetIgnoreCase, []any{"Get", "List"}, []any{"list", "get"}, true},
 		{"set differs", plugins.SetIgnoreCase, []any{"Get", "List"}, []any{"get", "delete"}, false},
 		{"set item re-cased", plugins.SetIgnoreCase, "Get", "get", true},
@@ -1045,8 +1035,8 @@ func TestEquivalences(t *testing.T) {
 }
 
 // TestResolveRulePaths checks that the resolve gate covers the paths of every
-// rule field, including the paths conditions, placeholders, ForEach, UniqueBy
-// and ListKeys read, and the values of Defaults.
+// rule field, including the paths conditions, placeholders, ForEach and
+// ListKeys read, and the values of Defaults.
 func TestResolveRulePaths(t *testing.T) {
 	def, err := azure.GetResourceDefinition("Microsoft.KeyVault/vaults", "2025-05-01")
 	if err != nil || def == nil {
@@ -1057,8 +1047,7 @@ func TestResolveRulePaths(t *testing.T) {
 		Versions: plugins.From("2019-09-01"),
 		Rules: plugins.Rules{
 			Validate: map[string][]plugins.Check{
-				"properties.accessPolicies": {plugins.UniqueBy("objectId", "applicationI")},
-				"properties.tenantId":       {plugins.KnownValues()},
+				"properties.tenantId": {plugins.KnownValues()},
 			},
 			Deprecated: map[string]string{"properties.vaultUr": "m"},
 			Defaults: map[string]any{
@@ -1093,7 +1082,7 @@ func TestResolveRulePaths(t *testing.T) {
 	}
 	joined := strings.Join(got, "\n")
 	for _, typo := range []string{
-		"properties.accessPolicies[].applicationI", "properties.vaultUr", "properties.enableSoftDelet", "properties.sku.nam",
+		"properties.vaultUr", "properties.enableSoftDelet", "properties.sku.nam",
 		"properties.accessPolicies[].tenantI", "properties.publicNetworkAcces", "properties.accessPolicie", "properties.createMod",
 		"properties.networkAcls.ipRules[].valu", "properties.enableRbacAuthorization", "properties.tenantId",
 	} {
@@ -1102,7 +1091,7 @@ func TestResolveRulePaths(t *testing.T) {
 		}
 	}
 	// The ipRules typo is reported for both Equivalent and ListKeys.
-	if len(got) != 12 {
-		t.Errorf("Resolve = %v, want 12 errors", got)
+	if len(got) != 11 {
+		t.Errorf("Resolve = %v, want 11 errors", got)
 	}
 }

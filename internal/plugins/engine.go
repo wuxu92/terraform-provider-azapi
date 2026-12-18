@@ -2,6 +2,8 @@ package plugins
 
 import (
 	"errors"
+	"slices"
+	"strings"
 
 	aztypes "github.com/Azure/terraform-provider-azapi/internal/azure/types"
 )
@@ -112,11 +114,27 @@ func deprecation(message string) Check {
 //     known value in Azure, and rules that need it are skipped.
 //   - Date is the evaluation date (YYYY-MM-DD) for Retired; when it is empty,
 //     only retirements without Since apply.
+//   - Ignored lists the resource's ignore_body_changes paths. ForceNew,
+//     Transitions and CustomizeDiff rules at or under one of them do not run:
+//     an ignored property never decides a replacement, even when its planned
+//     value is not known because an ancestor is not.
 type Diff struct {
 	Prior   map[string]any
 	Planned map[string]any
 	Remote  map[string]any
 	Date    string
+	Ignored []string
+}
+
+// ignores reports whether raw, a flat ARM path, is at or under an ignored
+// path of d.
+func (d Diff) ignores(raw string) bool {
+	for _, ig := range d.Ignored {
+		if raw == ig || strings.HasPrefix(raw, ig+".") {
+			return true
+		}
+	}
+	return false
 }
 
 func lookupValue(doc map[string]any, p path) any {
@@ -187,38 +205,60 @@ func (r *DiffResult) add(more DiffResult) {
 // value that is not the same as the value Azure has (see priorSide and same),
 // or to Unknown. A null or omitted planned value leaves the remote value alone
 // and does not trigger, and neither does a property whose value in Azure is
-// not known: missing data never plans a replacement.
+// not known, or known only to be set (see presenceOnly): missing data never
+// plans a replacement.
 func (p *Plugin) PlanDiff(d Diff) DiffResult {
+	return p.planDiff(d, func(string) bool { return false })
+}
+
+// planDiff is PlanDiff without the rules skip reports, and with the
+// equivalences it reports left out of same.
+func (p *Plugin) planDiff(d Diff, skip func(id string) bool) DiffResult {
 	var out DiffResult
 	if d.Prior != nil {
 		for i, fp := range p.forceNew {
 			raw := p.Rules.ForceNew[i]
+			id := KindForceNew.ID(raw)
+			if skip(id) || d.ignores(raw) {
+				continue
+			}
 			planned := lookupValue(d.Planned, fp)
 			if planned == nil || IsHidden(planned) {
 				continue
 			}
 			prior, known := p.priorSide(d, fp, raw)
-			if !known {
+			if !known || presenceOnly(d, fp) {
 				continue
 			}
-			finding := Finding{Rule: KindForceNew.ID(raw), Path: raw, Message: "cannot be changed in place, so the resource must be replaced"}
+			finding := Finding{Rule: id, Path: raw, Message: "cannot be changed in place, so the resource must be replaced"}
 			if IsUnknown(planned) {
 				finding.Message = "may change, which requires replacing the resource"
-			} else if prior != nil && p.same(raw, planned, prior) {
+			} else if prior != nil && p.same(raw, planned, prior, skip) {
 				continue
 			}
 			out.Replace = append(out.Replace, finding)
 		}
 	}
-	out.Findings = append(out.Findings, checkRequirements(d, p.Rules.Requirements, p.fallback(d))...)
+	requirements := checkRequirements(d, p.Rules.Requirements, p.fallback(d))
+	out.Findings = append(out.Findings, slices.DeleteFunc(requirements, func(f Finding) bool { return skip(f.Rule) })...)
 	for _, t := range p.transitions {
-		t.check(p, d, &out)
+		if !d.ignores(t.raw) {
+			t.check(p, d, skip, &out)
+		}
 	}
 	for _, r := range p.retired {
-		r.check(p, d, d.Date, &out)
+		if !skip(KindRetired.ID(r.Path)) {
+			r.check(p, d, d.Date, &out)
+		}
 	}
 	for _, c := range p.Rules.CustomizeDiff {
+		if skip(c.ID) || d.ignores(c.Path) {
+			continue
+		}
 		result := c.Check(d)
+		if !c.Replace {
+			result.Replace = nil
+		}
 		for _, list := range [][]Finding{result.Replace, result.Findings} {
 			for i := range list {
 				list[i].Rule = c.ID
@@ -230,17 +270,23 @@ func (p *Plugin) PlanDiff(d Diff) DiffResult {
 }
 
 // same reports whether a planned and a prior value at a flat ARM path are the
-// same value: equal (strings ignoring case), or equivalent per
-// Rules.Equivalent.
-func (p *Plugin) same(at string, planned, prior any) bool {
-	return equalValue(planned, prior) || p.Equivalent(at, planned, prior)
+// same value: equal (strings ignoring case), or equivalent per a
+// Rules.Equivalent rule skip does not report.
+func (p *Plugin) same(at string, planned, prior any, skip func(id string) bool) bool {
+	if equalValue(planned, prior) {
+		return true
+	}
+	eq, ok := p.equivalent[at]
+	return ok && !skip(eq.id) && eq.fn(planned, prior)
 }
 
 // RemoteDocument returns the values of remote, the resource as GET returns
 // it, at the paths the plan-time rules read on Azure's side: RemotePaths,
 // ForceNew, Transitions, Retired and the paths requirement conditions read.
-// azapi_resource keeps them until the next plan as Diff.Remote. It returns nil
-// when the rules read no such path.
+// azapi_resource keeps them until the next plan as Diff.Remote. An object is
+// kept as an empty object holding only the kept paths under it: the rules
+// learn that it is set, not its other values (see presenceOnly). It returns
+// nil when the rules read no such path.
 func (p *Plugin) RemoteDocument(remote any) map[string]any {
 	if len(p.remote) == 0 {
 		return nil
@@ -248,11 +294,26 @@ func (p *Plugin) RemoteDocument(remote any) map[string]any {
 	body, _ := remote.(map[string]any)
 	out := map[string]any{}
 	for _, rp := range p.remote {
-		if v := lookupValue(body, rp); v != nil {
-			rp.set(out, v)
+		switch v := lookupValue(body, rp).(type) {
+		case nil:
+		case map[string]any:
+			rp.setIfAbsent(out, map[string]any{})
+		default:
+			rp.set(out, Copy(v))
 		}
 	}
 	return out
+}
+
+// presenceOnly reports whether the value Azure has at p comes from d.Remote
+// as an object, of which RemoteDocument keeps only the kept paths under it:
+// it is known to be set, but not its value.
+func presenceOnly(d Diff, at path) bool {
+	if d.Prior == nil || d.Remote == nil || lookupValue(d.Prior, at) != nil {
+		return false
+	}
+	_, ok := lookupValue(d.Remote, at).(map[string]any)
+	return ok
 }
 
 // Equivalent reports whether a configured value and the remote value at an

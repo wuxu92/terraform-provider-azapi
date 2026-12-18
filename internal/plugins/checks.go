@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -105,18 +104,6 @@ func IntAtMost(maxValue int64) Check {
 	})
 }
 
-// IntOneOf accepts whole numbers equal to one of values.
-func IntOneOf(values ...int64) Check {
-	return wholeNumberCheck(func(f float64) error {
-		for _, value := range values {
-			if f == float64(value) {
-				return nil
-			}
-		}
-		return fmt.Errorf("must be one of %v, got %v", values, f)
-	})
-}
-
 // wholeNumberCheck accepts whole numbers that also pass check.
 func wholeNumberCheck(check func(f float64) error) Check {
 	return CheckFunc(func(v any) error {
@@ -125,20 +112,6 @@ func wholeNumberCheck(check func(f float64) error) Check {
 			return fmt.Errorf("must be a whole number, got %s", describe(v))
 		}
 		return check(f)
-	})
-}
-
-// FloatBetween accepts numbers, fractional or whole, from min to max.
-func FloatBetween(minValue, maxValue float64) Check {
-	return CheckFunc(func(v any) error {
-		f, ok := v.(float64)
-		if !ok {
-			return fmt.Errorf("must be a number, got %s", describe(v))
-		}
-		if f < minValue || f > maxValue {
-			return fmt.Errorf("must be between %v and %v, got %v", minValue, maxValue, f)
-		}
-		return nil
 	})
 }
 
@@ -241,66 +214,6 @@ func URL(schemes ...string) Check {
 		}
 		return nil
 	})
-}
-
-// ISO8601Duration accepts ISO 8601 durations (PnYnMnWnDTnHnMnS) from min to
-// max, themselves durations; "" leaves a bound open. Bounds compare
-// approximately: a year is 365 days, a month 30 days. It panics on an invalid
-// bound.
-func ISO8601Duration(minValue, maxValue string) Check {
-	bound := func(s string, open float64) float64 {
-		if s == "" {
-			return open
-		}
-		seconds, ok := parseISO8601Duration(s)
-		if !ok {
-			panic(fmt.Sprintf("plugins: invalid ISO 8601 duration bound %q", s))
-		}
-		return seconds
-	}
-	lo, hi := bound(minValue, math.Inf(-1)), bound(maxValue, math.Inf(1))
-	return stringCheck(func(s string) error {
-		seconds, ok := parseISO8601Duration(s)
-		switch {
-		case !ok:
-			return fmt.Errorf("must be an ISO 8601 duration such as PT1H, got %q", s)
-		case seconds < lo && maxValue == "":
-			return fmt.Errorf("must be at least %s, got %q", minValue, s)
-		case seconds > hi && minValue == "":
-			return fmt.Errorf("must be at most %s, got %q", maxValue, s)
-		case seconds < lo || seconds > hi:
-			return fmt.Errorf("must be between %s and %s, got %q", minValue, maxValue, s)
-		}
-		return nil
-	})
-}
-
-var iso8601Duration = regexp.MustCompile(`^P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?(T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$`)
-
-// iso8601Seconds holds the approximate seconds per component, in
-// iso8601Duration submatch order; index 4 is the "T" group.
-var iso8601Seconds = [...]float64{365 * 86400, 30 * 86400, 7 * 86400, 86400, 0, 3600, 60, 1}
-
-// parseISO8601Duration returns the approximate length of s in seconds.
-func parseISO8601Duration(s string) (float64, bool) {
-	m := iso8601Duration.FindStringSubmatch(s)
-	if m == nil || m[5] == "T" {
-		return 0, false
-	}
-	var seconds float64
-	var components int
-	for i, n := range m[1:] {
-		if i == 4 || n == "" {
-			continue
-		}
-		f, err := strconv.ParseFloat(n, 64)
-		if err != nil {
-			return 0, false
-		}
-		seconds += f * iso8601Seconds[i]
-		components++
-	}
-	return seconds, components > 0
 }
 
 // RFC3339 accepts RFC 3339 timestamps, e.g. "2024-01-02T15:04:05Z".
@@ -446,87 +359,6 @@ func listCheck(check func(list []any) error) Check {
 	})
 }
 
-// MaxEntries accepts objects (maps) of at most n entries.
-func MaxEntries(n int) Check {
-	return CheckFunc(func(v any) error {
-		m, ok := v.(map[string]any)
-		if !ok {
-			return fmt.Errorf("must be an object, got %s", describe(v))
-		}
-		if len(m) > n {
-			return fmt.Errorf("must have at most %d entries, got %d", n, len(m))
-		}
-		return nil
-	})
-}
-
-// UniqueBy accepts lists of objects whose values at keys, dot paths relative to
-// each item, are unique as a tuple. Absent or null values count as empty;
-// strings compare ignoring case. Items that are not objects or whose tuple
-// holds Unknown are skipped.
-func UniqueBy(keys ...string) Check {
-	u := uniqueBy{keys: keys, paths: make([]path, len(keys))}
-	for i, key := range keys {
-		// NewRegistry rejects a malformed key through relativePaths.
-		u.paths[i], _ = parseFlatPath(key)
-	}
-	return u
-}
-
-type uniqueBy struct {
-	keys  []string
-	paths []path
-}
-
-func (u uniqueBy) Check(v any) error {
-	list, err := asList(v)
-	if err != nil {
-		return err
-	}
-	seen := make(map[string]int, len(list))
-	for i, item := range list {
-		key, ok := u.identity(item)
-		if !ok {
-			continue
-		}
-		if j, dup := seen[key]; dup {
-			return fmt.Errorf("must have unique %s: items %d and %d are equal", strings.Join(u.keys, ", "), j, i)
-		}
-		seen[key] = i
-	}
-	return nil
-}
-
-// identity returns item's tuple at the keys, or false to skip item.
-func (u uniqueBy) identity(item any) (string, bool) {
-	obj, ok := item.(map[string]any)
-	if !ok {
-		return "", false
-	}
-	parts := make([]string, len(u.paths))
-	for i, keyPath := range u.paths {
-		if keyPath == nil {
-			return "", false
-		}
-		v, _ := keyPath.lookup(obj)
-		switch v := v.(type) {
-		case nil:
-			parts[i] = "s"
-		case string:
-			parts[i] = "s" + strings.ToLower(v)
-		default:
-			if IsUnknown(v) {
-				return "", false
-			}
-			parts[i] = fmt.Sprintf("%T%v", v, v)
-		}
-	}
-	return strings.Join(parts, "\x00"), true
-}
-
-// relativePaths lets the resolve gate resolve "<rule path>[].<key>".
-func (u uniqueBy) relativePaths() []string { return u.keys }
-
 // All accepts values passing every check, returning the first error.
 func All(checks ...Check) Check {
 	return allChecks(checks)
@@ -541,24 +373,6 @@ func (a allChecks) Check(v any) error {
 		}
 	}
 	return nil
-}
-
-// Any accepts values passing at least one check; otherwise it returns the
-// last check's error.
-func Any(checks ...Check) Check {
-	return anyChecks(checks)
-}
-
-type anyChecks []Check
-
-func (a anyChecks) Check(v any) error {
-	var err error
-	for _, check := range a {
-		if err = check.Check(v); err == nil {
-			return nil
-		}
-	}
-	return err
 }
 
 // AsWarning reports the errors of check as warnings rather than errors, for a
@@ -586,8 +400,6 @@ func nestsDirectCheck(c Check) bool {
 	var children []Check
 	switch c := c.(type) {
 	case allChecks:
-		children = c
-	case anyChecks:
 		children = c
 	case warning:
 		children = []Check{c.check}
@@ -641,18 +453,10 @@ func describeCheck(c Check) string {
 		return fmt.Sprintf("must be one of [%s]", strings.Join(c, ", "))
 	case delimitedOneOfIgnoreCase:
 		return fmt.Sprintf("must be a %q-separated list of [%s]", c.sep, strings.Join(c.values, ", "))
-	case uniqueBy:
-		return "items must be unique by " + strings.Join(c.keys, ", ")
 	case warning:
 		return describeCheck(c.check) + ", as a warning"
 	case allChecks:
 		return describeChecks(c)
-	case anyChecks:
-		parts := make([]string, len(c))
-		for i, child := range c {
-			parts[i] = describeCheck(child)
-		}
-		return "any of: " + strings.Join(parts, " | ")
 	}
 	return "is validated"
 }

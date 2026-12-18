@@ -7,9 +7,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Azure/terraform-provider-azapi/internal/azure"
 	"github.com/Azure/terraform-provider-azapi/internal/plugins"
 	"github.com/Azure/terraform-provider-azapi/internal/plugins/catalog"
-	"github.com/Azure/terraform-provider-azapi/internal/services/dynamic"
 	"github.com/Azure/terraform-provider-azapi/utils"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -72,23 +72,25 @@ func pluginDocument(model *AzapiResourceModel, body, sensitive types.Dynamic) (m
 	return doc, true
 }
 
-// mergeHidden marks every property of sensitive that doc lacks as Hidden,
-// merging objects both have.
+// mergeHidden marks every property sensitive sets as Hidden in doc: the
+// request merges sensitive_body over body, so its values win, and rules
+// never see them. Objects merge, so the properties of body sensitive does
+// not set stay visible; a null is sent as null; any other sensitive value
+// replaces the body value whole.
 func mergeHidden(doc, sensitive map[string]any) {
 	for key, v := range sensitive {
-		if v == nil {
-			continue
-		}
-		existing, set := doc[key]
-		switch {
-		case !set || existing == nil:
-			doc[key] = plugins.Hidden
-		default:
-			a, okA := existing.(map[string]any)
-			b, okB := v.(map[string]any)
-			if okA && okB {
-				mergeHidden(a, b)
+		switch v := v.(type) {
+		case nil:
+			doc[key] = nil
+		case map[string]any:
+			existing, ok := doc[key].(map[string]any)
+			if !ok {
+				existing = map[string]any{}
+				doc[key] = existing
 			}
+			mergeHidden(existing, v)
+		default:
+			doc[key] = plugins.Hidden
 		}
 	}
 }
@@ -182,40 +184,47 @@ func pluginObject(attributes map[string]attr.Value) map[string]any {
 	return out
 }
 
-// pluginPlanDiff applies the plan-time rules of a to the planned resource.
-// Replacements and request edits are reported only when a request will be
-// sent: on create, or on an update whose body or type changes. So changing
-// resource_plugin alone never replaces the resource, and a plan without
-// changes stays quiet.
-func pluginPlanDiff(ctx context.Context, diags *diag.Diagnostics, requiresReplace *path.Paths, private PrivateData, a *plugins.Active, config, plan, state *AzapiResourceModel, ignored []string) {
-	addPluginFindings(diags, a, a.Unsupported())
-	addPluginFindings(diags, a, a.Denied())
-	planned, ok := pluginDocument(plan, plan.Body, config.SensitiveBody)
-	if !ok {
+// pluginPlan applies the plan-time rules of the plugin to the resource
+// through plugins.Active.Plan. The rules see what an apply would send: the
+// configured type and body when the plan sends a request (on create, or when
+// output is unknown), as the deferred restore in ModifyPlan plans them, not the
+// state type and body a no-op plan keeps.
+func (r *AzapiResource) pluginPlan(ctx context.Context, diags *diag.Diagnostics, requiresReplace *path.Paths, private PrivateData, config, plan, state *AzapiResourceModel, ignored []string) {
+	sends := state == nil || plan.Output.IsUnknown()
+	typeValue, body := plan.Type, plan.Body
+	if sends {
+		typeValue, body = config.Type, config.Body
+	}
+	a := r.activePlugin(typeValue.ValueString(), config.ResourcePlugin)
+	if a == nil {
 		return
 	}
-	d := plugins.Diff{Planned: planned, Date: time.Now().UTC().Format(time.DateOnly)}
-	var owned []string
+	in := plugins.PlanInput{
+		Ignored:  ignored,
+		Sends:    sends,
+		Validate: config.SchemaValidationEnabled.IsNull() || config.SchemaValidationEnabled.ValueBool(),
+		Date:     time.Now().UTC().Format(time.DateOnly),
+	}
+	if planned, ok := pluginDocument(plan, body, config.SensitiveBody); ok {
+		in.Planned = planned
+	}
+	if resourceType, apiVersion, err := utils.GetAzureResourceTypeApiVersion(typeValue.ValueString()); err == nil {
+		in.Definition, _ = azure.GetResourceDefinition(resourceType, apiVersion)
+	}
 	if state != nil {
-		d.Prior, _ = pluginDocument(state, state.Body, types.DynamicNull())
-		d.Planned = plugins.WithoutIgnoredPaths(d.Planned, d.Prior, ignored)
+		in.Prior, _ = pluginDocument(state, state.Body, types.DynamicNull())
 		remote, ds := pluginRemote(ctx, private, a.Plugin())
-		owned, _ = pluginOwned(ctx, private)
+		diags.Append(ds...)
+		owned, ds := pluginOwned(ctx, private)
 		if diags.Append(ds...); diags.HasError() {
 			return
 		}
-		d.Remote = remote
+		in.Remote, in.Owned = remote, owned
 	}
-	result := a.PlanDiff(d)
-	addPluginFindings(diags, a, result.Findings)
-	if state != nil && plan.Type.Equal(state.Type) && dynamic.SemanticallyEqual(plan.Body, state.Body) {
-		return
-	}
-	if state != nil && len(result.Replace) != 0 {
-		addPluginReplacements(diags, requiresReplace, a, result.Replace)
-		return
-	}
-	addPluginEdits(diags, a, a.PlannedEdits(d.Planned, state != nil, owned))
+	out := a.Plan(in)
+	addPluginFindings(diags, a, out.Findings)
+	addPluginReplacements(diags, requiresReplace, a, out.Replace)
+	addPluginEdits(diags, a, out.Edits)
 }
 
 // addPluginFindings reports findings one diagnostic per attribute and kind:
@@ -242,9 +251,12 @@ func addPluginFindings(diags *diag.Diagnostics, a *plugins.Active, findings []pl
 			diags.AddAttributeWarning(path.Root(g.attribute), "Configuration warning", detail)
 		case a.Enforced():
 			diags.AddAttributeError(path.Root(g.attribute), "Invalid configuration", detail)
-		default:
+		case !a.Verified():
 			diags.AddAttributeWarning(path.Root(g.attribute), "Configuration may be rejected by Azure",
 				detail+" The plugin is not verified for this API version, so the plan continues.")
+		default:
+			diags.AddAttributeWarning(path.Root(g.attribute), "Configuration may be rejected by Azure",
+				detail+" The resource type is not listed in the provider's resource_plugins.enforced_types, so the plan continues.")
 		}
 	}
 }

@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// Helpers for CustomizeDiff and BeforePut functions that read and edit ARM
+// Helpers for CustomizeDiff functions that read and edit ARM
 // documents and report findings. Paths use the Value syntax: no [] wildcard.
 
 // String returns the string at path. ok is false when the value is absent,

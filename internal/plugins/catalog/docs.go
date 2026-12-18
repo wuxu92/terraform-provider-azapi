@@ -48,30 +48,36 @@ func renderType(b *strings.Builder, pieces []*plugins.Plugin) {
 	} else {
 		versions += ", stable only"
 	}
+	var verified []string
+	for _, p := range pieces {
+		verified = append(verified, p.VerifiedVersions...)
+	}
 	status := "Advisory: errors are reported as warnings, and replacement, request and drift rules do not run."
-	if first.Enforce {
-		status = fmt.Sprintf("Enforced through API version %s: errors fail the plan, and replacement, request and drift rules can run with `resource_plugin = \"full\"`. Advisory for later API versions.", first.VerifiedThrough)
+	if len(verified) != 0 {
+		status = fmt.Sprintf("Verified with API version %s: there, errors fail the plan when the type is in `enforced_types`, and replacement, request and drift rules can run with `resource_plugin = \"full\"`. Advisory for the other API versions.", strings.Join(verified, ", "))
 	}
 	fmt.Fprintf(b, "%s. %s\n\n", versions, status)
 
+	// A rule is one row per ID and declaration: pieces can declare the same
+	// ID differently, e.g. with more checks.
 	type row struct {
 		info   plugins.RuleInfo
-		ranges []plugins.VersionRange
+		pieces []int
 	}
 	var rows []*row
-	byID := map[string]*row{}
-	for _, p := range pieces {
+	byInfo := map[plugins.RuleInfo]*row{}
+	for i, p := range pieces {
 		for _, info := range p.RuleInfos() {
-			rw, ok := byID[info.ID]
+			rw, ok := byInfo[info]
 			if !ok {
 				rw = &row{info: info}
-				byID[info.ID] = rw
+				byInfo[info] = rw
 				rows = append(rows, rw)
 			}
-			rw.ranges = append(rw.ranges, p.Versions)
+			rw.pieces = append(rw.pieces, i)
 		}
 	}
-	partial := slices.ContainsFunc(rows, func(rw *row) bool { return len(rw.ranges) != len(pieces) })
+	partial := slices.ContainsFunc(rows, func(rw *row) bool { return len(rw.pieces) != len(pieces) })
 	if partial {
 		b.WriteString("| Rule ID | Effect | Path | API versions | Rule |\n|---|---|---|---|---|\n")
 	} else {
@@ -80,23 +86,34 @@ func renderType(b *strings.Builder, pieces []*plugins.Plugin) {
 	for _, rw := range rows {
 		fmt.Fprintf(b, "| `%s` | %s | `%s` |", rw.info.ID, rw.info.Effect, rw.info.Path)
 		if partial {
-			fmt.Fprintf(b, " %s |", describeRanges(rw.ranges, len(pieces)))
+			fmt.Fprintf(b, " %s |", describeRanges(pieces, rw.pieces))
 		}
 		fmt.Fprintf(b, " %s |\n", cell(rw.info.Summary))
 	}
 	b.WriteString("\n")
 }
 
-// describeRanges describes the contiguous pieces a rule applies to.
-func describeRanges(ranges []plugins.VersionRange, pieces int) string {
-	if len(ranges) == pieces {
+// describeRanges describes the API versions of the pieces at indexes, merging
+// adjacent pieces.
+func describeRanges(pieces []*plugins.Plugin, indexes []int) string {
+	if len(indexes) == len(pieces) {
 		return "all"
 	}
-	from, until := ranges[0].From, ranges[len(ranges)-1].Until
-	if until == "" {
-		return "from " + from
+	var parts []string
+	for i := 0; i < len(indexes); {
+		j := i
+		for j+1 < len(indexes) && indexes[j+1] == indexes[j]+1 && pieces[indexes[j]].Versions.Until == pieces[indexes[j+1]].Versions.From {
+			j++
+		}
+		from, until := pieces[indexes[i]].Versions.From, pieces[indexes[j]].Versions.Until
+		if until == "" {
+			parts = append(parts, "from "+from)
+		} else {
+			parts = append(parts, fmt.Sprintf("%s to before %s", from, until))
+		}
+		i = j + 1
 	}
-	return fmt.Sprintf("%s to before %s", from, until)
+	return strings.Join(parts, "; ")
 }
 
 func cell(s string) string {

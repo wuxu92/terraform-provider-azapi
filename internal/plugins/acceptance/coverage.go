@@ -104,48 +104,54 @@ func (s Suite) problems() []string {
 		for _, p := range c.validateScript() {
 			add("%s: %s", prefix, p)
 		}
-		version := s.version()
-		cp := registry.Lookup(s.plugin.Type, version)
-		if cp == nil {
-			add("%s: the plugin does not cover API version %s", prefix, version)
-			continue
-		}
-		if !cp.Verified(version) {
-			add("%s: the plugin is not verified with API version %s", prefix, version)
-		}
-		infos := ruleInfos(cp)
-		for _, id := range c.Rules {
-			info, ok := infos[id]
-			if !ok {
-				add("%s: no rule has ID %q at API version %s", prefix, id, version)
-				continue
-			}
-			if err := c.Script.spec().fits(info); err != nil {
-				add("%s: rule %s: %v", prefix, id, err)
-			}
-			if covered[cp] == nil {
-				covered[cp] = map[string]bool{}
-			}
-			covered[cp][id] = true
-		}
-		if c.Script.nullShowsDiff && !slices.ContainsFunc(c.Rules, func(id string) bool {
-			info, ok := infos[id]
-			return ok && explicitNullAt(s.requestBody(c.Script.to), info.Path)
-		}) {
-			add("%s: NullShowsDiff needs to set a rule's property to null", prefix)
-		}
-		if c.Offline == OnlineCase {
-			if err := s.renders(c, version); err != nil {
-				add("%s: %v", prefix, err)
-			}
-		}
 		if c.Script.evidence.kind == evidenceRejects {
 			if _, err := regexp.Compile(c.Script.evidence.pattern); err != nil {
 				add("%s: AzureRejects pattern: %v", prefix, err)
 			}
 		}
-		if err := s.replay(cp, version, c, nil); err != nil {
-			add("%s: offline replay: %v", prefix, err)
+		if len(s.versions()) == 0 {
+			add("%s: the plugin is verified with no API version", prefix)
+		}
+		// The live suite runs the case against every verified version.
+		for _, version := range s.versions() {
+			at := prefix
+			if len(s.versions()) > 1 {
+				at = fmt.Sprintf("%s at API version %s", prefix, version)
+			}
+			cp := registry.Lookup(s.plugin.Type, version)
+			if cp == nil {
+				add("%s: the plugin does not cover API version %s", at, version)
+				continue
+			}
+			infos := ruleInfos(cp)
+			for _, id := range c.Rules {
+				info, ok := infos[id]
+				if !ok {
+					add("%s: no rule has ID %q at API version %s", at, id, version)
+					continue
+				}
+				if err := c.Script.spec().fits(info); err != nil {
+					add("%s: rule %s: %v", at, id, err)
+				}
+				if covered[cp] == nil {
+					covered[cp] = map[string]bool{}
+				}
+				covered[cp][id] = true
+			}
+			if c.Script.nullShowsDiff && !slices.ContainsFunc(c.Rules, func(id string) bool {
+				info, ok := infos[id]
+				return ok && explicitNullAt(s.requestBody(c.Script.to), info.Path)
+			}) {
+				add("%s: NullShowsDiff needs to set a rule's property to null", at)
+			}
+			if c.Offline == OnlineCase {
+				if err := s.renders(c, version); err != nil {
+					add("%s: %v", at, err)
+				}
+			}
+			if err := s.replay(cp, version, c, nil); err != nil {
+				add("%s: offline replay: %v", at, err)
+			}
 		}
 	}
 	for _, problem := range s.acceptsProblems() {
@@ -215,7 +221,7 @@ func sameCompiled(p plugins.Plugin, want []*plugins.Plugin) error {
 }
 
 func fingerprint(p *plugins.Plugin) []string {
-	lines := []string{fmt.Sprintf("previews %t, enforced %t through %s, revision %s", p.Previews, p.Enforce, p.VerifiedThrough, p.Revision())}
+	lines := []string{fmt.Sprintf("previews %t, enforced %t, verified with %v, revision %s", p.Previews, p.Enforce, p.VerifiedVersions, p.Revision())}
 	for _, info := range p.RuleInfos() {
 		lines = append(lines, fmt.Sprintf("%s (%s) at %s: %s", info.ID, info.Effect, info.Path, info.Summary))
 	}
@@ -350,11 +356,9 @@ func rangeVerified(p *plugins.Plugin) bool {
 	return holdsVerified(p, p.Versions)
 }
 
-// holdsVerified reports whether r holds a version p is verified with: its
-// From, or VerifiedThrough, the newest, which a preview From on its date
-// precedes.
+// holdsVerified reports whether r holds a version p is verified with.
 func holdsVerified(p *plugins.Plugin, r plugins.VersionRange) bool {
-	return p.Verified(r.From) || (p.Enforce && r.Contains(p.VerifiedThrough))
+	return p.Enforce && slices.ContainsFunc(p.VerifiedVersions, r.Contains)
 }
 
 func ruleInfos(p *plugins.Plugin) map[string]plugins.RuleInfo {

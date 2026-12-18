@@ -15,8 +15,8 @@ import (
 // it wherever its parent object is:
 //
 //   - each rule's value unknown until apply: the rule reports nothing and
-//     plans no request edit, as it cannot tell yet (it may plan a
-//     replacement: the value may change);
+//     plans no request edit it does not plan for the known value, as it
+//     cannot tell yet (it may plan a replacement: the value may change);
 //   - each rule's value removed from to, or null: the rule reports nothing
 //     and plans no replacement, as removing a property is how a
 //     configuration stops managing it; only a transition may warn, e.g. that
@@ -36,7 +36,7 @@ import (
 func (rp *replay) edges(req planRequest, got evaluation) {
 	for _, id := range rp.c.Rules {
 		if info, ok := rp.info(id); ok && info.Path != "" {
-			rp.valueEdges(req, info)
+			rp.valueEdges(req, got, info)
 		}
 	}
 	if req.from == nil {
@@ -69,8 +69,9 @@ func (rp *replay) edges(req planRequest, got evaluation) {
 	}
 }
 
-// valueEdges plans the edge variants of the value of the rule info in req.to.
-func (rp *replay) valueEdges(req planRequest, info plugins.RuleInfo) {
+// valueEdges plans the edge variants of the value of the rule info in req.to,
+// whose plan is got.
+func (rp *replay) valueEdges(req planRequest, got evaluation, info plugins.RuleInfo) {
 	id := info.ID
 	at, elements := strings.CutSuffix(info.Path, "[]")
 	set := slices.ContainsFunc(valuesAt(req.to, at), func(v any) bool { return v != nil && !plugins.IsUnknown(v) })
@@ -103,7 +104,11 @@ func (rp *replay) valueEdges(req planRequest, info plugins.RuleInfo) {
 		})
 	}
 	unknown := func(what string, e evaluation) {
-		if fs := append(ruleFindings(e.findings, id), ruleFindings(e.edits, id)...); len(fs) != 0 {
+		fs := ruleFindings(e.findings, id)
+		if !hasRule(got.edits, id) {
+			fs = append(fs, ruleFindings(e.edits, id)...)
+		}
+		if len(fs) != 0 {
 			rp.fail("with %s unknown until apply, rule %s reports %s", what, id, listFindings(fs))
 		}
 	}

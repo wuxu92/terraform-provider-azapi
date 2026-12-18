@@ -23,8 +23,10 @@ func (p Plugin) split() ([]Plugin, error) {
 	if err := p.Versions.validate(); err != nil {
 		return nil, err
 	}
-	if p.Enforce && !p.Versions.Contains(p.VerifiedThrough) {
-		return nil, fmt.Errorf("VerifiedThrough %q is outside %s", p.VerifiedThrough, p.Versions)
+	for _, v := range p.VerifiedVersions {
+		if !p.Covers(v) {
+			return nil, fmt.Errorf("verified version %q is outside %s", v, p.Versions)
+		}
 	}
 	if len(p.Versioned) == 0 {
 		return []Plugin{p}, nil
@@ -44,7 +46,7 @@ func (p Plugin) split() ([]Plugin, error) {
 
 	var pieces []Plugin
 	for i := 0; i+1 < len(bounds); i++ {
-		piece := Plugin{Type: p.Type, Versions: VersionRange{From: bounds[i]}, Previews: p.Previews, Enforce: p.Enforce, VerifiedThrough: p.VerifiedThrough, Rules: p.Rules}
+		piece := Plugin{Type: p.Type, Versions: VersionRange{From: bounds[i]}, Previews: p.Previews, Enforce: p.Enforce, Rules: p.Rules}
 		if bounds[i+1] != openEnd {
 			piece.Versions.Until = bounds[i+1]
 		}
@@ -63,6 +65,13 @@ func (p Plugin) split() ([]Plugin, error) {
 		if reflect.ValueOf(piece.Rules).IsZero() {
 			continue
 		}
+		for _, v := range p.VerifiedVersions {
+			if piece.Versions.Contains(v) {
+				piece.VerifiedVersions = append(piece.VerifiedVersions, v)
+			}
+		}
+		// A piece no verified version falls in is advisory.
+		piece.Enforce = piece.Enforce && len(piece.VerifiedVersions) != 0
 		pieces = append(pieces, piece)
 	}
 	return pieces, nil
@@ -87,7 +96,6 @@ func mergeRules(base, add Rules) (Rules, error) {
 		CustomizeDiff:    concat(base.CustomizeDiff, add.CustomizeDiff),
 		RemotePaths:      appendNew(base.RemotePaths, add.RemotePaths),
 		PreserveChildren: concat(base.PreserveChildren, add.PreserveChildren),
-		ResendImmutable:  concat(base.ResendImmutable, add.ResendImmutable),
 		OmitOnUpdate:     concat(base.OmitOnUpdate, add.OmitOnUpdate),
 		ClearOnRemove:    concat(base.ClearOnRemove, add.ClearOnRemove),
 		RequiredOnCreate: concat(base.RequiredOnCreate, add.RequiredOnCreate),

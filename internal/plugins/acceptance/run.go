@@ -58,26 +58,38 @@ func Run(t *testing.T, s Suite) {
 	if err != nil {
 		t.Fatalf("building the Azure client: %v", err)
 	}
-	tiers := map[string][]liveCase{"gating": s.gatingCases()}
+	tiers := map[tier][]liveCase{tierGating: s.gatingCases()}
+	for i := range tiers[tierGating] {
+		tiers[tierGating][i].version = s.version()
+	}
+	// Each case runs against every verified version, the generated cases
+	// against the latest only.
+	versions := s.versions()
 	for _, c := range s.Cases {
-		if tier := c.tier(); tier != "offline" {
-			tiers[tier] = append(tiers[tier], liveCase{name: c.Name, c: c, steps: c.Script.spec().live})
+		if tr := c.tier(); tr != tierOffline {
+			for _, v := range versions {
+				name := c.Name
+				if len(versions) > 1 {
+					name += "@" + v
+				}
+				tiers[tr] = append(tiers[tr], liveCase{name: name, c: c, version: v, steps: c.Script.spec().live})
+			}
 		}
 	}
-	for _, tier := range []string{"gating", "plan", "lifecycle", "expensive"} {
-		cases := tiers[tier]
+	for _, tr := range liveTiers {
+		cases := tiers[tr]
 		if len(cases) == 0 {
 			continue
 		}
-		t.Run(tier, func(t *testing.T) {
-			if tier == "expensive" && os.Getenv(EnvExpensive) != "1" {
+		t.Run(string(tr), func(t *testing.T) {
+			if tr == tierExpensive && os.Getenv(EnvExpensive) != "1" {
 				t.Skipf("set %s=1 to run the expensive cases", EnvExpensive)
 			}
 			t.Parallel()
 			for _, lc := range cases {
 				t.Run(lc.name, func(t *testing.T) {
 					t.Parallel()
-					r := &runner{suite: s, c: lc.c, data: liveData(), version: s.version(), client: client, rec: &recorder{}}
+					r := &runner{suite: s, c: lc.c, data: liveData(), version: lc.version, client: client, rec: &recorder{}}
 					r.run(t, lc.steps(r))
 				})
 			}
@@ -87,9 +99,10 @@ func Run(t *testing.T, s Suite) {
 
 // liveCase is a subtest of Run: a case of the suite, or a generated one.
 type liveCase struct {
-	name  string
-	c     Case
-	steps func(*runner) []step
+	name    string
+	c       Case
+	version string
+	steps   func(*runner) []step
 }
 
 func liveData() Data {

@@ -110,7 +110,7 @@ func (p path) lookup(doc any) (any, bool) {
 
 // Value returns the value at a dot-separated path without array markers, and
 // whether every segment is present. A path through an unknown value yields
-// Unknown. It is meant for CustomizeDiff and BeforePut implementations.
+// Unknown. It is meant for CustomizeDiff implementations.
 func Value(doc map[string]any, rawPath string) (any, bool) {
 	p, err := parseFlatPath(rawPath)
 	if err != nil {
